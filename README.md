@@ -132,9 +132,49 @@ Each peptide is searched, with I = L, against every reference sequence except
 those identical to the query protein. The first hit wins, in this order:
 
 1. identical: `identical_except_IL` if the match holds only via I/L.
-2. same-mass rearranged: a 1- or 2-residue unit swapped for one with the same
-   elemental composition, e.g. GG↔N or FP↔PF.
+2. same-mass rearranged: one 1- or 2-residue unit swapped for another unit
+   with the same elemental composition (full list below).
 3. deamidation: a single N→D or Q→E.
+
+**Same-mass rearrangements searched** (default `--max-unit 2`). A variant
+differs from the query by exactly one swap at one position; the reference is
+then searched for that variant. Units with the same composition:
+
+- **Any two adjacent residues in reverse order**, XY↔YX (e.g. FP↔PF). This
+  covers all 171 pairs of the 19 residues (I is folded into L).
+- **Different residues with the same composition.** These 15 groups are every
+  case among 1- and 2-residue units:
+
+| Monoisotopic mass (Da) | Composition | Interchangeable units |
+| --- | --- | --- |
+| 114.04293 | C4H6N2O2 | N, GG |
+| 128.05858 | C5H8N2O2 | Q, AG, GA |
+| 158.06914 | C6H10N2O3 | AS, SA, GT, TG |
+| 170.10552 | C8H14N2O2 | AV, VA, GL, LG |
+| 185.08004 | C7H11N3O3 | AN, NA, GQ, QG |
+| 186.06405 | C7H10N2O4 | AD, DA, EG, GE |
+| 200.11609 | C9H16N2O3 | LS, SL, TV, VT |
+| 202.07760 | C8H14N2O2S | AM, MA, CV, VC |
+| 215.09061 | C8H13N3O4 | NT, TN, QS, SQ |
+| 216.07462 | C8H12N2O5 | DT, TD, ES, SE |
+| 227.12699 | C10H17N3O3 | LN, NL, QV, VQ |
+| 228.11100 | C10H16N2O4 | DL, LD, EV, VE |
+| 234.10044 | C12H14N2O3 | AY, YA, FS, SF |
+| 243.08552 | C9H13N3O5 | DQ, QD, EN, NE |
+| 300.12224 | C15H16N4O3 | HY, YH, NW, WN |
+
+Compositions are for unmodified residues. With carbamidomethylated
+cysteine, AM↔CV is still reported but the two are 57 Da apart in the
+spectrum. Not searched:
+
+- near-isobaric pairs such as K/Q (0.036 Da) or F/oxidised M (0.033 Da);
+- more than one swap in the same peptide;
+- rearrangements of 3 or more residues, unless you raise `--max-unit`, which
+  multiplies the variants per peptide.
+
+For a same-mass hit, `n_fragment_ions_that_distinguish` counts the b/y ions
+whose mass differs by more than `--ion-tol` between the two peptides. A value
+of 0 means no spectrum can tell them apart.
 
 The enzyme status of the matching stretch in the reference protein then decides
 between two verdicts:
