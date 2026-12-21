@@ -242,3 +242,50 @@ def test_near_cognate_skips_short_peptides():
     # a long peptide is reported under the default floor
     out = dc.nearest_in_reference_many(["HQGVMVSMGQKDSY"], ref, max_subs=1)
     assert [a for a, _, _ in out["HQGVMVSMGQKDSY"]] == ["P2"]
+
+
+def test_loose_only_ions_do_not_resolve():
+    """Ions that vanish on tightening are a tolerance artefact, not evidence.
+
+    An ion trap needs a loose absolute tolerance, but that window also sweeps
+    up unrelated peaks. A run of such peaks can look like a real ion series --
+    this is the ACTBP11 case, where 9 consecutive b ions appeared at 0.3 Da
+    and none at all at 0.05 Da.
+    """
+    q, twin = "PEPTIDEK", "PEPTVDEK"
+    disc = dc.distinguishing_ions(q, twin)
+    assert disc, "fixture must have distinguishing ions"
+
+    t, o, z, mz = ld.theoretical_ladder(q, {}, 0.0, 0.0, 2)
+    want = {(d[0][0], int(d[0][1:])) for d in disc}
+    # put every distinguishing ion in the spectrum, but 0.2 Da off: inside a
+    # 0.3 Da window, outside a 0.05 Da one
+    peaks = [m + 0.2 for ti, oi, zi, m in zip(t, o, z, mz)
+             if zi == 1 and (ti, int(oi)) in want]
+
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(ld.SpectrumSource, "get", lambda self, f, s: peaks)
+
+    spec = pd.DataFrame([{
+        "protein_id": "orf1", "gene_name": "G",
+        "specificity": "Same-mass peptide elsewhere",
+        "matched_entry_peptide": f"K.{q}.R", "twin_peptide": f"K.{twin}.R",
+        "twin_peptide_protein": "P1|OTHER:1-8"}])
+    psms = pd.DataFrame([{"peptide": q, "charge": 2, "file": "f", "scan": 1,
+                          "mods": {}, "nterm": 0.0, "cterm": 0.0}])
+
+    out = dc.run(spec, psms, [], tol_da=0.3)
+    r = out.iloc[0]
+    # the loose window sees them all; none survives tightening
+    assert r.n_observed_discriminating == len(disc)
+    assert r.n_observed_tight == 0
+    assert r.observed_loose_only_ions
+    assert r.discrimination_verdict.startswith("not resolved")
+    assert "loose" in r.discrimination_verdict
+
+    # the same peaks placed accurately do resolve it
+    peaks[:] = [p - 0.2 for p in peaks]
+    r2 = dc.run(spec, psms, [], tol_da=0.3).iloc[0]
+    assert r2.n_observed_tight == len(disc)
+    assert r2.discrimination_verdict.startswith("resolved")
+    monkey.undo()

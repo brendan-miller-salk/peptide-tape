@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from . import __version__
+from .discriminate import TIGHT_TOL_DA
 from .io import add_query_args, query_from_args, read_table
 
 
@@ -135,7 +136,7 @@ def cmd_discriminate(a):
                  tol_da=a.tol_da, tol_da_by=kv(a.tol_da_by),
                  by_col=a.ppm_by_col, fixed=ld.parse_fixed(a.fixed_mod),
                  tol=a.ion_tol, include_unique=a.include_unique or bool(a.reference),
-                 near_twins=near, log=_log)
+                 near_twins=near, tight_tol=a.tight_tol_da, log=_log)
     _write(out, a.out)
     if len(out):
         _log(out.discrimination_verdict.str.split(":").str[0].value_counts().to_string())
@@ -269,6 +270,9 @@ def main(argv=None):
                         "near-cognates a same-mass search cannot see")
     s.add_argument("--max-subs", type=int, default=1,
                    help="with --reference: how many substitutions still count as near")
+    s.add_argument("--tight-tol-da", type=float, default=TIGHT_TOL_DA,
+                   help="second, tight tolerance used to tell real ions from peaks a loose "
+                        "window happened to cover; only ions seen here count as resolved")
     s.add_argument("--include-unique", action="store_true",
                    help="keep Unique entries in the output even without --reference")
     s.add_argument("--out", required=True)

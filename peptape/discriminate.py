@@ -74,6 +74,14 @@ def observed_ions(peptide, mods, nterm, cterm, charge, obs_mz, *, fixed=None,
 # peptide and reporting it would only manufacture doubt.
 MIN_NEAR_COGNATE_LEN = 9
 
+# A loose absolute tolerance is needed for ion trap data, but it also sweeps up
+# unrelated peaks: against an 890-peak CID spectrum the random-match rate is
+# 2.0% at 20 ppm and 40.5% at +/-0.3 Da. Ions seen ONLY in the loose window are
+# therefore weak evidence, and a run of them can look like a real ion series
+# while being noise. Every spectrum is scored a second time at this tight
+# tolerance so the two can be told apart.
+TIGHT_TOL_DA = 0.05
+
 
 def nearest_in_reference_many(peptides, sequences, max_subs=1, exclude=None, log=None,
                               min_len=MIN_NEAR_COGNATE_LEN):
@@ -164,7 +172,7 @@ def nearest_in_reference(peptide, sequences, max_subs=1, exclude=None):
 
 def run(spec, psms, spectra, *, ppm=20.0, ppm_by=None, by_col=None,
         tol_da=None, tol_da_by=None, fixed=None, tol=0.005,
-        include_unique=False, near_twins=None, log=None):
+        include_unique=False, near_twins=None, tight_tol=TIGHT_TOL_DA, log=None):
     """One row per ambiguous (entry, peptide) pair.
 
     spec    specificity output (needs matched_entry_peptide, twin_peptide)
@@ -202,7 +210,7 @@ def run(spec, psms, spectra, *, ppm=20.0, ppm_by=None, by_col=None,
             # peptide's own sequence is dropped, via exclude= at the call site
             disc = distinguishing_ions(q, t, tol)
             names = [d[0] for d in disc]
-            seen, scanned = set(), 0
+            seen, tight_seen, scanned = set(), set(), 0
             for h in psms[psms["peptide"] == q].itertuples(index=False):
                 try:
                     mz = src.get(str(h.file), int(h.scan))
@@ -215,20 +223,32 @@ def run(spec, psms, spectra, *, ppm=20.0, ppm_by=None, by_col=None,
                 da = tol_da if tol_da_by is None else tol_da_by.get(key, tol_da)
                 seen |= observed_ions(h.peptide, h.mods, h.nterm, h.cterm,
                                       h.charge, mz, fixed=fixed, ppm=p, tol_da=da)
+                # score again tight, to separate real ions from peaks the loose
+                # window happened to cover (see TIGHT_TOL_DA)
+                tight_seen |= observed_ions(
+                    h.peptide, h.mods, h.nterm, h.cterm, h.charge, mz, fixed=fixed,
+                    ppm=min(p, 20.0),
+                    tol_da=min(da, tight_tol) if da is not None else None)
                 scanned += 1
             got = [n for n in names if (n[0], int(n[1:])) in seen]
+            tight = [n for n in got if (n[0], int(n[1:])) in tight_seen]
+            loose_only = [n for n in got if n not in tight]
             # one ion is evidence, not proof: a single low-intensity peak inside
             # tolerance can be noise, so "all" and "some" are kept apart
             if not disc:
                 v = "indistinguishable: no b/y ion differs"
             elif not scanned:
                 v = "no spectrum scored"
-            elif len(got) == len(disc):
+            elif not tight:
+                # every hit vanished on tightening: that is a tolerance
+                # artefact, not evidence, so it does not count as resolution
+                v = (f"not resolved: 0/{len(disc)} at tight tolerance"
+                     + (f" ({len(got)} seen only at the loose tolerance)" if got else ""))
+            elif len(tight) == len(disc):
                 v = f"resolved: all {len(disc)} distinguishing ions observed"
-            elif got:
-                v = f"partly resolved: {len(got)}/{len(disc)} distinguishing ions observed"
             else:
-                v = f"not resolved: 0/{len(disc)} distinguishing ions observed"
+                v = (f"partly resolved: {len(tight)}/{len(disc)} distinguishing ions observed"
+                     + (f", +{len(loose_only)} loose-only" if loose_only else ""))
             rows.append({
                 "protein_id": r.protein_id,
                 "gene_name": getattr(r, "gene_name", ""),
@@ -240,12 +260,15 @@ def run(spec, psms, spectra, *, ppm=20.0, ppm_by=None, by_col=None,
                 "discriminating_ions": ";".join(names),
                 "n_observed_discriminating": len(got),
                 "observed_discriminating_ions": ";".join(got),
+                "n_observed_tight": len(tight),
+                "observed_loose_only_ions": ";".join(loose_only),
                 "n_spectra_scored": scanned,
                 "discrimination_verdict": v,
             })
     cols = ["protein_id", "gene_name", "specificity", "query_peptide", "twin_peptide",
             "twin_peptide_protein", "n_discriminating", "discriminating_ions",
             "n_observed_discriminating", "observed_discriminating_ions",
+            "n_observed_tight", "observed_loose_only_ions",
             "n_spectra_scored", "discrimination_verdict"]
     return pd.DataFrame(rows, columns=cols)
 
@@ -257,6 +280,8 @@ DICTIONARY = [
     ("discriminating_ions", "Which ions those are, e.g. b6;y5"),
     ("n_observed_discriminating", "How many of them matched a peak in this entry's own spectra"),
     ("observed_discriminating_ions", "Which ones were observed"),
+    ("n_observed_tight", f"How many survive a tight tolerance (<= {TIGHT_TOL_DA} Da). Only these count toward the verdict"),
+    ("observed_loose_only_ions", "Seen at the run's tolerance but NOT when tightened: likely unrelated peaks, not evidence"),
     ("n_spectra_scored", "PSMs found for this peptide and read from the spectrum files"),
     ("discrimination_verdict", "resolved (all seen) / partly resolved / not resolved / "
                                "indistinguishable (none differ) / no spectrum scored"),

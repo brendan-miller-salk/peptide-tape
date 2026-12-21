@@ -216,7 +216,7 @@ For each entry `specificity` did not call `Unique`, it recomputes the singly-cha
 
 | `discrimination_verdict` | meaning |
 | --- | --- |
-| `resolved` | every distinguishing ion was observed |
+| `resolved` | every distinguishing ion was observed, at tight tolerance |
 | `partly resolved` | some were. One ion inside tolerance can be noise, so this is evidence, not proof |
 | `not resolved` | none were: the spectrum does not choose between the two |
 | `indistinguishable` | no b/y ion differs at all, so no spectrum ever can |
@@ -246,6 +246,19 @@ peptape discriminate ... --ppm-by hcd=20 --tol-da-by cid=0.3 --ppm-by-col arm
 `--tol-da` sets it for every arm. On that dataset ±0.3 Da covers 93.8% of observed error. 87% of the CID errors were positive, i.e. a systematic calibration offset; peptape reports rather than silently corrects it, since correcting a miscalibration you have not verified is how a tool starts inventing matches.
 
 Pick the tolerance from your own data, and note the cost: against an 890-peak CID spectrum the random-match rate was 2.0% at 20 ppm but 40.5% at ±0.3 Da. Ion counts from a loose tolerance corroborate; they do not prove.
+
+#### Ions seen only in the loose window do not count
+
+Because a loose window sweeps up unrelated peaks, every spectrum is scored a second time at `--tight-tol-da` (default 0.05 Da). Only ions that survive that count toward the verdict; the rest appear in `observed_loose_only_ions`, with `n_observed_tight` holding the honest count.
+
+Without this, noise imitates evidence. On one AP-MS dataset a pseudogene peptide showed **nine consecutive b ions (b7–b15)** at ±0.3 Da — the shape of a real, interpretable ion series, every ion spanning the single substitution that separates it from β-actin — and **zero** at 0.05 Da, with no plateau in between (0 → 1 → 3 → 5 → 9 as the window widened). The HCD spectrum of the same peptide, where 20 ppm is well calibrated, also showed nothing. Another peptide went from 6/6 "resolved" to 1/6.
+
+A verdict of `not resolved` says so explicitly when this happens:
+
+```
+not resolved: 0/21 at tight tolerance (9 seen only at the loose tolerance)
+partly resolved: 2/24 distinguishing ions observed, +9 loose-only
+```
 
 #### Near-cognates: what `Unique` does not cover
 
