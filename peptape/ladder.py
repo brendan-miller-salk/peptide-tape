@@ -65,14 +65,20 @@ def parse_fragpipe_mods(s, peptide):
     return mods, nt, ct
 
 
+def strip_flanks(s):
+    """'K.PEP.R' -> 'PEP'. Leaves a sequence without flanks untouched."""
+    s = str(s).strip()
+    if s.count(".") >= 2 and re.match(r"^[A-Z-]\.", s):
+        return s.split(".", 1)[1].rsplit(".", 1)[0]
+    return s
+
+
 def parse_modified_sequence(s, mass_kind="delta"):
     """Bracketed masses after residues: 'n[229.16]PEPM[15.99]K' or '[+229.16]-PEPM[+15.99]K'.
     mass_kind='total' when the bracket holds the modified residue's total mass
     (FragPipe 'Modified Peptide' style, e.g. M[147.0354]).
     Returns (peptide, {pos: delta}, nterm_delta, cterm_delta)."""
-    s = str(s).strip()
-    if s.count(".") >= 2 and re.match(r"^[A-Z-]\.", s):      # K.PEP.R flanks
-        s = s.split(".", 1)[1].rsplit(".", 1)[0]
+    s = strip_flanks(s)
     nt = ct = 0.0
     if m := re.match(r"^n?\[([+-]?\d+(?:\.\d+)?)\]-?", s):
         v = float(m.group(1))
@@ -129,9 +135,13 @@ def theoretical_ladder(peptide, mods, nterm=0.0, cterm=0.0, precursor_charge=2,
     return np.array(types), np.array(ords), np.array(zs), np.array(mzs)
 
 
-def match_ions(theo_mz, obs_mz, ppm=20.0, window=None):
-    """Nearest observed peak within ppm for each theoretical m/z (peaks may be
-    shared). Peaks and ions inside `window` (lo, hi) are excluded.
+def match_ions(theo_mz, obs_mz, ppm=20.0, window=None, tol_da=None):
+    """Nearest observed peak within tolerance for each theoretical m/z (peaks
+    may be shared). Peaks and ions inside `window` (lo, hi) are excluded.
+
+    tol_da sets an absolute tolerance in Da instead of ppm. Ion trap fragment
+    error is roughly constant in Da, not in ppm, so a single ppm value is both
+    too tight at low m/z and too loose at high m/z for that data.
     Returns a boolean array: matched."""
     mz = np.sort(np.asarray(obs_mz, dtype=float))
     if window:
@@ -143,7 +153,8 @@ def match_ions(theo_mz, obs_mz, ppm=20.0, window=None):
     lo = mz[np.clip(k - 1, 0, len(mz) - 1)]
     hi = mz[np.clip(k, 0, len(mz) - 1)]
     near = np.where(np.abs(lo - theo_mz) <= np.abs(hi - theo_mz), lo, hi)
-    matched = np.abs(near - theo_mz) <= theo_mz * ppm / 1e6
+    limit = tol_da if tol_da is not None else theo_mz * ppm / 1e6
+    matched = np.abs(near - theo_mz) <= limit
     if window:
         matched &= ~((theo_mz >= window[0]) & (theo_mz <= window[1]))
     return matched
@@ -176,9 +187,9 @@ def coverage(b_ords, y_ords, n, consec=5):
 
 
 def score_psm(peptide, mods, nterm, cterm, charge, obs_mz, *, ppm=20.0, window=None,
-              consec=5, max_frag_charge=None):
+              consec=5, max_frag_charge=None, tol_da=None):
     t, o, z, mz = theoretical_ladder(peptide, mods, nterm, cterm, charge, max_frag_charge)
-    m = match_ions(mz, obs_mz, ppm, window)
+    m = match_ions(mz, obs_mz, ppm, window, tol_da)
     b = set(o[m & (t == "b")].tolist())
     y = set(o[m & (t == "y")].tolist())
     cov = coverage(b, y, len(peptide), consec)
@@ -366,7 +377,7 @@ def select_candidates(psms, max_candidates=5, lock_to_top=True):
     return out
 
 
-def score_candidates(cands, spectra, *, fixed=None, ppm=20.0, window=None, consec=5,
+def score_candidates(cands, spectra, *, fixed=None, ppm=20.0, window=None, consec=5, tol_da=None,
                      max_frag_charge=None, log=print):
     rows = []
     fixed = fixed or {}
@@ -378,6 +389,7 @@ def score_candidates(cands, spectra, *, fixed=None, ppm=20.0, window=None, conse
             continue
         mods = apply_fixed_mods(r.peptide, r.mods, fixed)
         cov = score_psm(r.peptide, mods, r.nterm, r.cterm, r.charge, mz, ppm=ppm, window=window,
+                        tol_da=tol_da,
                         consec=consec, max_frag_charge=max_frag_charge)
         rows.append({"peptide": r.peptide, "candidate_rank": r.candidate_rank, "file": r.file,
                      "scan": r.scan, "charge": r.charge, **cov})

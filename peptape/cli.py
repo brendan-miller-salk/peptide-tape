@@ -76,7 +76,7 @@ def cmd_ladder(a):
     files = _spectra_files(a.spectra)
     window = ld.REPORTER_WINDOWS[a.label] if a.reporter_window is None else tuple(a.reporter_window)
     scored = ld.score_candidates(cands, ld.SpectrumSource(files), fixed=ld.parse_fixed(a.fixed_mod),
-                                 ppm=a.ppm, window=window, consec=a.consec,
+                                 ppm=a.ppm, window=window, consec=a.consec, tol_da=a.tol_da,
                                  max_frag_charge=a.max_frag_charge, log=_log)
     out = Path(a.outdir)
     _write(scored, out / "ladder_candidates.csv")
@@ -86,6 +86,9 @@ def cmd_ladder(a):
 
 
 # ------------------------------------------------------------ discriminate
+SEP_ = " | "
+
+
 def cmd_discriminate(a):
     from . import discriminate as dc
     from . import ladder as ld
@@ -99,12 +102,40 @@ def cmd_discriminate(a):
                              modseq=a.psm_modseq_col, mods_format=a.mods_format)
     for c in keep:                      # normalize_psms drops extra columns
         norm[c] = psm[c].values[:len(norm)] if len(psm) == len(norm) else None
-    ppm_by = None
-    if a.ppm_by:
-        ppm_by = {k: float(v) for k, v in (x.split("=", 1) for x in a.ppm_by)}
-    out = dc.run(spec, norm, _spectra_files(a.spectra), ppm=a.ppm, ppm_by=ppm_by,
+    kv = lambda xs: {k: float(v) for k, v in (x.split("=", 1) for x in xs)} if xs else None
+    near = None
+    if a.reference:
+        from .io import read_fasta
+        seqs = {}
+        for f in a.reference:
+            for acc, gene, seq in read_fasta(f):
+                seqs[acc] = seq
+        _log(f"searching {len(seqs):,} reference sequences for near-cognates "
+             f"(<= {a.max_subs} substitution(s))")
+        # entry_peptides carry flanks ("R.PEP.K"); the reference holds bare
+        # sequence, so strip them before comparing or nothing ever matches.
+        rows = [(r, [ld.strip_flanks(x)
+                     for x in str(getattr(r, "entry_peptides", "") or "").split(SEP_) if x])
+                for r in spec.itertuples(index=False)]
+        found = dc.nearest_in_reference_many(
+            [b for _, peps in rows for b in peps], seqs, a.max_subs, log=_log)
+        near = {}
+        for r, peps in rows:
+            for bare in peps:
+                for acc, stretch, d in found.get(bare, ()):
+                    # d == 0 is the peptide finding its own entry (or another
+                    # copy of the same sequence); specificity already handles
+                    # exact sharing, and a self-match is not a near-cognate.
+                    if d == 0:
+                        continue
+                    near.setdefault(r.protein_id, []).append(
+                        (bare, stretch, f"{acc} ({d} sub)"))
+                    break               # nearest only
+    out = dc.run(spec, norm, _spectra_files(a.spectra), ppm=a.ppm, ppm_by=kv(a.ppm_by),
+                 tol_da=a.tol_da, tol_da_by=kv(a.tol_da_by),
                  by_col=a.ppm_by_col, fixed=ld.parse_fixed(a.fixed_mod),
-                 tol=a.ion_tol, log=_log)
+                 tol=a.ion_tol, include_unique=a.include_unique or bool(a.reference),
+                 near_twins=near, log=_log)
     _write(out, a.out)
     if len(out):
         _log(out.discrimination_verdict.str.split(":").str[0].value_counts().to_string())
@@ -199,6 +230,9 @@ def main(argv=None):
     s.add_argument("--fixed-mod", nargs="*", default=["C=57.02146"],
                    help="RESIDUE=MASS or RESIDUE=tmt|tmtpro|itraq4|itraq8, added where no mod is assigned")
     s.add_argument("--ppm", type=float, default=20.0)
+    s.add_argument("--tol-da", type=float, default=None,
+                   help="absolute fragment tolerance in Da, instead of --ppm; "
+                        "ion trap error is roughly constant in Da, e.g. 0.3")
     s.add_argument("--max-frag-charge", type=int, default=None, help="default: precursor charge - 1 (min 1)")
     s.add_argument("--consec", type=int, default=5, help="run length for the consecutive-ion criterion")
     s.add_argument("--max-candidates", type=int, default=5)
@@ -219,11 +253,24 @@ def main(argv=None):
     s.add_argument("--fixed-mod", nargs="*", default=["C=57.02146"])
     s.add_argument("--ppm", type=float, default=20.0)
     s.add_argument("--ppm-by", nargs="*", default=None, metavar="KEY=PPM",
-                   help="per-group tolerance, e.g. hcd=20 cid=400, with --ppm-by-col")
+                   help="per-group tolerance, e.g. hcd=20, with --ppm-by-col")
+    s.add_argument("--tol-da", type=float, default=None,
+                   help="absolute tolerance in Da instead of --ppm")
+    s.add_argument("--tol-da-by", nargs="*", default=None, metavar="KEY=DA",
+                   help="per-group absolute tolerance, e.g. cid=0.3, with --ppm-by-col; "
+                        "wins over --ppm-by for that key")
     s.add_argument("--ppm-by-col", default=None,
                    help="PSM column holding the --ppm-by key (e.g. an acquisition-mode column)")
     s.add_argument("--ion-tol", type=float, default=0.005,
                    help="Da; two ions count as the same mass within this")
+    s.add_argument("--reference", nargs="*", default=None,
+                   help="reference FASTA(s): also check entries specificity called Unique "
+                        "against their nearest same-length stretch, which catches "
+                        "near-cognates a same-mass search cannot see")
+    s.add_argument("--max-subs", type=int, default=1,
+                   help="with --reference: how many substitutions still count as near")
+    s.add_argument("--include-unique", action="store_true",
+                   help="keep Unique entries in the output even without --reference")
     s.add_argument("--out", required=True)
     s.set_defaults(func=cmd_discriminate)
 

@@ -228,3 +228,17 @@ def test_discriminate_skips_unique():
                           "twin_peptide_protein": ""}])
     psms = pd.DataFrame(columns=["peptide", "charge", "file", "scan", "mods", "nterm", "cterm"])
     assert len(dc.run(spec, psms, [])) == 0
+
+
+def test_near_cognate_skips_short_peptides():
+    """A 1-sub neighbour is near-certain by chance below 9 aa, so don't report it."""
+    ref = {"P1": "AAAAAEAFELVRAAAAA", "P2": "MMMMMHQGVMVGMGQKDSYMMMMM"}
+    # 7-mer: a real 1-sub neighbour exists, but it is below the length floor
+    out = dc.nearest_in_reference_many(["EAFELLR"], ref, max_subs=1)
+    assert out == {}
+    # same peptide passes once the floor is lowered
+    out = dc.nearest_in_reference_many(["EAFELLR"], ref, max_subs=1, min_len=7)
+    assert [a for a, _, _ in out["EAFELLR"]] == ["P1"]
+    # a long peptide is reported under the default floor
+    out = dc.nearest_in_reference_many(["HQGVMVSMGQKDSY"], ref, max_subs=1)
+    assert [a for a, _, _ in out["HQGVMVSMGQKDSY"]] == ["P2"]

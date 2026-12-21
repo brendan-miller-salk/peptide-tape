@@ -226,7 +226,41 @@ For each entry `specificity` did not call `Unique`, it recomputes the singly-cha
 
 `n_discriminating` reproduces `specificity`'s own `n_fragment_ions_that_distinguish` — a unit test asserts the two agree — and adds which ions they are.
 
-Use `--ppm-by KEY=PPM --ppm-by-col COLUMN` when runs differ in mass accuracy, for example `--ppm-by hcd=20 cid=400 --ppm-by-col arm` for a dataset mixing Orbitrap and ion trap fragmentation. Matching ion trap spectra at an Orbitrap tolerance silently reports zero observed ions.
+#### Tolerance: ion trap error is constant in Da, not ppm
+
+Use `--ppm-by KEY=PPM --ppm-by-col COLUMN` when runs differ in mass accuracy. Matching ion trap spectra at an Orbitrap tolerance silently reports zero observed ions — not an error, just an empty result.
+
+A ppm tolerance is the wrong instrument for ion trap data. Measured on one Orbitrap/ion-trap dataset from confident ion–peak pairs:
+
+| Arm | Error | Shape |
+| --- | --- | --- |
+| HCD (Orbitrap) | median −2.0 ppm, quartiles −9 to +5.5 | ~0.003 Da flat; **20 ppm is right** |
+| CID (ion trap) | median **+0.118 Da, constant across every mass bin** | 331 ppm at *m/z* 300, 60 ppm at 1500 |
+
+Because the CID error is flat in Da, no single ppm value fits: anything loose enough for low *m/z* is far too loose up top. Use `--tol-da-by KEY=DA` instead, which takes precedence over ppm for that key:
+
+```
+peptape discriminate ... --ppm-by hcd=20 --tol-da-by cid=0.3 --ppm-by-col arm
+```
+
+`--tol-da` sets it for every arm. On that dataset ±0.3 Da covers 93.8% of observed error. 87% of the CID errors were positive, i.e. a systematic calibration offset; peptape reports rather than silently corrects it, since correcting a miscalibration you have not verified is how a tool starts inventing matches.
+
+Pick the tolerance from your own data, and note the cost: against an 890-peak CID spectrum the random-match rate was 2.0% at 20 ppm but 40.5% at ±0.3 Da. Ion counts from a loose tolerance corroborate; they do not prove.
+
+#### Near-cognates: what `Unique` does not cover
+
+`specificity` only searches exact-composition variants — I/L, same-mass swaps, deamidation. A plain substitution changes the peptide's mass, so it never appears there and the entry is called `Unique`. For a pseudogene of an abundant parent that is the wrong blind spot: ACTBP11's `HQGVMVSMGQKDSYVGDEAQSKR` differs from β-actin by one S→G, 30 Da, invisible to a same-mass test.
+
+`--reference FASTA [FASTA ...]` searches the full reference for stretches within `--max-subs` substitutions (default 1) and feeds any it finds through the same ion test. `--reference` implies `--include-unique`, which on its own re-examines `Unique` entries against their specificity twins.
+
+Two guards keep this honest:
+
+- **A length floor** (`MIN_NEAR_COGNATE_LEN`, 9 aa). Against a 294k-sequence human reference with random tryptic decoys, a 7-mer finds a 1-substitution neighbour **70%** of the time and an 8-mer 15%, while nothing of length ≥9 did (0/40 at each of 9, 11, 14, 16, 22, 23, 27). Below the floor a hit is noise, so those peptides are skipped and the count is logged.
+- **Self-matches are dropped.** A peptide finds its own entry at 0 substitutions; `specificity` already covers exact sharing.
+
+The search scans the reference once for all peptides, with a pigeonhole prefilter: with ≤ *k* substitutions, a peptide split into *k*+1 chunks must match one chunk exactly, so only sequences containing some chunk need the full comparison. On 92 peptides against 294k sequences this ran in ~42 s rather than ~70 min.
+
+**A near-cognate hit is not a refutation.** It means a competitor exists that a same-mass search could not see; the ion test then says whether the spectra rule it out. When they do not, the entry is *unresolved, not rejected* — usually because the distinguishing ions were never acquired, which is a statement about coverage.
 
 ### cds-overlap
 
