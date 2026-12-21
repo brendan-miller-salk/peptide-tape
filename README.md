@@ -10,7 +10,8 @@ peptides:
 | `ladder` | Does at least one PSM show a convincing b/y fragment-ion ladder? | `any_consec5`, `any_full_by_union`, `any_full_b`, `any_full_y` |
 | `specificity` | Could another protein in the reference proteome explain the same peptides? | `specificity` (Unique / Shared peptide / Possible fragment · same gene / · other protein / Same-mass peptide elsewhere / Deamidation-only match) |
 | `cds-overlap` | Do the peptides sit on nucleotides that already encode an annotated CDS? | `status` (All / Some / No peptides) |
-| `rollup` | Join the four into one table, one row per protein. | |
+| `discriminate` | For an ambiguous peptide, which b/y ions separate it from its twin, and were they observed? | `n_discriminating`, `discriminating_ions`, `observed_discriminating_ions`, `discrimination_verdict` |
+| `rollup` | Join the per-protein tables into one, one row per protein. | |
 
 These are the four filter groups of the Brain Microprotein Atlas dashboard
 (Peptide Evidence, Fragment-Ion Coverage, Peptide Specificity, Peptides on
@@ -51,6 +52,7 @@ Column names are options: `--protein-col`, `--peptide-col`, `--sequence-col`,
 | `ladder` | PSM table(s) and the spectra (mzML or MGF) |
 | `specificity` | protein sequences (column or `--proteins-fasta`); reference FASTA(s) |
 | `cds-overlap` | protein sequences; ORF CDS models (GTF or BED12); annotation GTF |
+| `discriminate` | the `specificity` output; PSM table(s) and the spectra |
 
 Apply FDR and PSM gates before or through `--filter`. The package does not re-score identifications.
 
@@ -206,6 +208,26 @@ Runtime is about 0.8 s per protein with peptides, per process, against UniProt
 human with isoforms (250k distinct sequences). With `--processes 8`, 3,200
 proteins take about 8 minutes.
 
+### discriminate
+
+`specificity` reports how many fragment ions *could* separate a peptide from the protein that might explain it; `ladder` reports how much of the b/y ladder was *observed*. Neither says whether the ions that matter are among the ones seen, so an ambiguous call still had to be settled by opening the spectrum. This joins them.
+
+For each entry `specificity` did not call `Unique`, it recomputes the singly-charged b/y ladder of the peptide and of its twin, takes the ions whose m/z differs by more than `--ion-tol` (0.005 Da), and intersects those with the ions matched in that peptide's own PSMs:
+
+| `discrimination_verdict` | meaning |
+| --- | --- |
+| `resolved` | every distinguishing ion was observed |
+| `partly resolved` | some were. One ion inside tolerance can be noise, so this is evidence, not proof |
+| `not resolved` | none were: the spectrum does not choose between the two |
+| `indistinguishable` | no b/y ion differs at all, so no spectrum ever can |
+| `no spectrum scored` | no PSM for that peptide in the given tables |
+
+**High ladder coverage does not imply resolution.** A peptide can cover 92% of its ladder and still be unresolved when the one ion that differs is the one not seen; a letter-identical twin has no distinguishing ion at any coverage. Conversely a 2-ion difference fully observed settles the question, however sparse the rest of the ladder.
+
+`n_discriminating` reproduces `specificity`'s own `n_fragment_ions_that_distinguish` — a unit test asserts the two agree — and adds which ions they are.
+
+Use `--ppm-by KEY=PPM --ppm-by-col COLUMN` when runs differ in mass accuracy, for example `--ppm-by hcd=20 cid=400 --ppm-by-col arm` for a dataset mixing Orbitrap and ion trap fragmentation. Matching ion trap spectra at an Orbitrap tolerance silently reports zero observed ions.
+
 ### cds-overlap
 
 1. Each peptide is found in its ORF's protein sequence and mapped to genomic
@@ -276,6 +298,7 @@ peptape/
   ladder.py       fragment-ion ladder, PSM normalization, mzML/MGF lookup
   specificity.py  reference search, verdicts, twin peptides
   cds_overlap.py  peptide placement, annotated-CDS overlap, BED12 export
+  discriminate.py distinguishing ions vs observed ions for ambiguous entries
   rollup.py       join per-protein tables
   cli.py          command line
 tests/

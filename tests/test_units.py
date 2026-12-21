@@ -4,6 +4,7 @@ import pandas as pd
 import pytest
 
 from peptape import cds_overlap as co
+from peptape import discriminate as dc
 from peptape import io, ladder as ld
 from peptape import specificity as sp
 from peptape.count import run as count_run
@@ -179,3 +180,51 @@ def test_cds_overlap_end_to_end():
     merged_minus = co.merge_intervals({"ann": ("chr1", "-", [(100, 118)])})
     assert co.run(placed, merged_minus)[0].status.iloc[0] == "No peptides"
     assert co.run(placed, merged_minus, strand_mode="both")[0].status.iloc[0] == "All peptides"
+
+
+# ------------------------------------------------------------- discriminate
+def test_distinguishing_ions_isobaric_and_not():
+    # I/L are the same mass: nothing can separate them
+    assert dc.distinguishing_ions("PEPTIDEK", "PEPTLDEK") == []
+    # identical sequences likewise
+    assert dc.distinguishing_ions("ACDEK", "ACDEK") == []
+    # I->V at position 5 of 8 moves every ion that spans the substitution
+    names = [n for n, _, _ in dc.distinguishing_ions("PEPTIDEK", "PEPTVDEK")]
+    assert names == ["b5", "b6", "b7", "y4", "y5", "y6", "y7"]
+
+
+def test_distinguishing_ions_matches_specificity_count():
+    """dc.distinguishing_ions must agree with specificity._n_distinguishing."""
+    sp._R = {"S": sp.Settings()}                       # _n_distinguishing reads tolerance here
+    for a, b in [("DSYVGEDAQSK", "DSYVGDEAQSK"),       # ED -> DE swap
+                 ("MLVASIR", "MLVAISR"),
+                 ("PEPTIDEK", "PEPTVDEK"),
+                 ("ACDEK", "ACDEK")]:
+        assert len(dc.distinguishing_ions(a, b)) == sp._n_distinguishing(a, b), (a, b)
+
+
+def test_discriminate_verdicts():
+    """A peptide can be fully covered and still unresolved."""
+    spec = pd.DataFrame([{
+        "protein_id": "orf1", "gene_name": "G", "specificity": "Same-mass peptide elsewhere",
+        "matched_entry_peptide": "K.PEPTIDEK.R", "twin_peptide": "K.PEPTVDEK.R",
+        "twin_peptide_protein": "P1|OTHER:1-8"}])
+    psms = pd.DataFrame(columns=["peptide", "charge", "file", "scan",
+                                 "mods", "nterm", "cterm"])
+    out = dc.run(spec, psms, [])
+    assert out.n_discriminating.iloc[0] == 7
+    assert out.discrimination_verdict.iloc[0] == "no spectrum scored"
+
+    # a letter-identical twin: no ion differs, whatever the spectrum shows
+    spec2 = spec.assign(twin_peptide="E.PEPTIDEK.S")
+    out2 = dc.run(spec2, psms, [])
+    assert out2.n_discriminating.iloc[0] == 0
+    assert out2.discrimination_verdict.iloc[0].startswith("indistinguishable")
+
+
+def test_discriminate_skips_unique():
+    spec = pd.DataFrame([{"protein_id": "orf1", "gene_name": "G", "specificity": "Unique",
+                          "matched_entry_peptide": "", "twin_peptide": "",
+                          "twin_peptide_protein": ""}])
+    psms = pd.DataFrame(columns=["peptide", "charge", "file", "scan", "mods", "nterm", "cterm"])
+    assert len(dc.run(spec, psms, [])) == 0
