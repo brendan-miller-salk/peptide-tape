@@ -247,11 +247,15 @@ peptape discriminate ... --ppm-by hcd=20 --tol-da-by cid=0.3 --ppm-by-col arm
 
 Pick the tolerance from your own data, and note the cost: against an 890-peak CID spectrum the random-match rate was 2.0% at 20 ppm but 40.5% at ±0.3 Da. Ion counts from a loose tolerance corroborate; they do not prove.
 
-#### Ions seen only in the loose window do not count
+#### An ion counts when it sits where real ions sit
 
-Because a loose window sweeps up unrelated peaks, every spectrum is scored a second time at `--tight-tol-da` (default 0.05 Da). Only ions that survive that count toward the verdict; the rest appear in `observed_loose_only_ions`, with `n_observed_tight` holding the honest count.
+A loose window sweeps up unrelated peaks, so every matched ion is checked against the window real ions actually occupy. That window is **measured, not assumed**, because ion trap error is not centred on zero: `--tight-mads` (default 2) sets its half-width in MADs of the error distribution, and both the centre and the MAD are pooled per `--ppm-by-col` group from the ions matched in that group.
 
-Without this, noise imitates evidence. On one AP-MS dataset a pseudogene peptide showed **nine consecutive b ions (b7–b15)** at ±0.3 Da — the shape of a real, interpretable ion series, every ion spanning the single substitution that separates it from β-actin — and **zero** at 0.05 Da, with no plateau in between (0 → 1 → 3 → 5 → 9 as the window widened). The HCD spectrum of the same peptide, where 20 ppm is well calibrated, also showed nothing. Another peptide went from 6/6 "resolved" to 1/6.
+A fixed tight window centred on zero is the wrong test — on one dataset ±0.05 Da kept only 42% of real CID ions, so it measured calibration rather than reality. Pooling matters too: estimated from a single 6-ion spectrum the centre wobbles by ±0.042 Da and keeps 65% of real ions, against 80% at 40.
+
+The default of 2 MAD comes from a shifted-ladder decoy control (every b/y ion moved 11.5 Da, a mass no fragment has): decoy contamination is 4.9% at 2 MAD, 8.2% at 3, 13.2% at 4. Measured windows on that dataset were CID +0.1175 ± 0.1265 Da (481 ions) and HCD −0.0007 ± 0.0063 Da (225 ions), logged on every run.
+
+Consistency, not count, is what separates signal from noise. One pseudogene peptide showed **nine consecutive b ions (b7–b15)**, each spanning the single substitution dividing it from β-actin — the shape of a textbook ion series — but they scattered from +0.097 to +0.243 Da, and its own HCD spectrum showed 0 of 21. A 7-mer's six ions clustered within 0.02 Da of the arm's offset and are real.
 
 A verdict of `not resolved` says so explicitly when this happens:
 

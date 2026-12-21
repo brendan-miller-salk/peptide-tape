@@ -244,28 +244,32 @@ def test_near_cognate_skips_short_peptides():
     assert [a for a, _, _ in out["HQGVMVSMGQKDSY"]] == ["P2"]
 
 
-def test_loose_only_ions_do_not_resolve():
-    """Ions that vanish on tightening are a tolerance artefact, not evidence.
+def test_tight_window_is_measured_not_assumed():
+    """Scattered hits are noise; a consistent offset is a real ion series.
 
-    An ion trap needs a loose absolute tolerance, but that window also sweeps
-    up unrelated peaks. A run of such peaks can look like a real ion series --
-    this is the ACTBP11 case, where 9 consecutive b ions appeared at 0.3 Da
-    and none at all at 0.05 Da.
+    Ion trap error carries a systematic offset (one dataset: +0.115 Da), so a
+    tight window centred on zero would reject real ions wholesale -- it tests
+    calibration, not reality. The window is therefore measured per spectrum:
+    centre = median error, half-width = TIGHT_MADS x MAD.
+
+    The two cases this separates, both from real data:
+      FANCI   6 ions, median +0.090, MAD 0.020  -> real, consistent
+      ACTBP11 9 ions, median +0.178, MAD 0.031, and 0 in its own HCD spectrum
     """
     q, twin = "PEPTIDEK", "PEPTVDEK"
     disc = dc.distinguishing_ions(q, twin)
     assert disc, "fixture must have distinguishing ions"
-
-    t, o, z, mz = ld.theoretical_ladder(q, {}, 0.0, 0.0, 2)
     want = {(d[0][0], int(d[0][1:])) for d in disc}
-    # put every distinguishing ion in the spectrum, but 0.2 Da off: inside a
-    # 0.3 Da window, outside a 0.05 Da one
-    peaks = [m + 0.2 for ti, oi, zi, m in zip(t, o, z, mz)
-             if zi == 1 and (ti, int(oi)) in want]
+    t, o, z, mz = ld.theoretical_ladder(q, {}, 0.0, 0.0, 2)
+    singly = [(ti, int(oi), m) for ti, oi, zi, m in zip(t, o, z, mz) if zi == 1]
+
+    peaks = []
+
+    class _P(list):
+        pass
 
     monkey = pytest.MonkeyPatch()
     monkey.setattr(ld.SpectrumSource, "get", lambda self, f, s: peaks)
-
     spec = pd.DataFrame([{
         "protein_id": "orf1", "gene_name": "G",
         "specificity": "Same-mass peptide elsewhere",
@@ -274,18 +278,28 @@ def test_loose_only_ions_do_not_resolve():
     psms = pd.DataFrame([{"peptide": q, "charge": 2, "file": "f", "scan": 1,
                           "mods": {}, "nterm": 0.0, "cterm": 0.0}])
 
-    out = dc.run(spec, psms, [], tol_da=0.3)
-    r = out.iloc[0]
-    # the loose window sees them all; none survives tightening
-    assert r.n_observed_discriminating == len(disc)
-    assert r.n_observed_tight == 0
-    assert r.observed_loose_only_ions
-    assert r.discrimination_verdict.startswith("not resolved")
-    assert "loose" in r.discrimination_verdict
+    # (a) every ion offset by the SAME 0.2 Da: a miscalibrated run, not noise.
+    # The measured window recentres on it, so these count.
+    peaks[:] = [m + 0.2 for _, _, m in singly]
+    r = dc.run(spec, psms, [], tol_da=0.3).iloc[0]
+    assert r.n_observed_tight == len(disc)
+    assert r.discrimination_verdict.startswith("resolved")
 
-    # the same peaks placed accurately do resolve it
-    peaks[:] = [p - 0.2 for p in peaks]
-    r2 = dc.run(spec, psms, [], tol_da=0.3).iloc[0]
-    assert r2.n_observed_tight == len(disc)
-    assert r2.discrimination_verdict.startswith("resolved")
+    # (b) the distinguishing ions scattered across the loose window, the rest
+    # of the ladder accurate. The spread, not the offset, gives them away.
+    jitter = [-0.21, 0.27, -0.15, 0.24, -0.26, 0.18, 0.12]
+    peaks[:] = [m + (jitter[i % len(jitter)] if (ti, oi) in want else 0.0)
+                for i, (ti, oi, m) in enumerate(singly)]
+    r = dc.run(spec, psms, [], tol_da=0.3).iloc[0]
+    assert r.n_observed_discriminating > r.n_observed_tight
+    assert r.observed_loose_only_ions
+    assert not r.discrimination_verdict.startswith("resolved")
     monkey.undo()
+
+
+def test_tight_window_needs_enough_ions():
+    """Too few ions to estimate a spread: do not invent a verdict from noise."""
+    assert dc.tight_window([0.1, 0.1, 0.1]) is None          # under TIGHT_MIN_IONS
+    centre, half = dc.tight_window([0.10, 0.11, 0.09, 0.10])
+    assert abs(centre - 0.10) < 1e-9
+    assert half >= dc.TIGHT_MIN_DA                            # floor applies

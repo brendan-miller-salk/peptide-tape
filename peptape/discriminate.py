@@ -76,11 +76,68 @@ MIN_NEAR_COGNATE_LEN = 9
 
 # A loose absolute tolerance is needed for ion trap data, but it also sweeps up
 # unrelated peaks: against an 890-peak CID spectrum the random-match rate is
-# 2.0% at 20 ppm and 40.5% at +/-0.3 Da. Ions seen ONLY in the loose window are
-# therefore weak evidence, and a run of them can look like a real ion series
-# while being noise. Every spectrum is scored a second time at this tight
-# tolerance so the two can be told apart.
-TIGHT_TOL_DA = 0.05
+# 2.0% at 20 ppm and 40.5% at +/-0.3 Da. Ions seen only in the loose window are
+# therefore weak evidence, and a run of them can imitate a real ion series.
+#
+# The test is NOT a fixed tight window. Ion trap error carries a systematic
+# offset (one dataset: +0.115 Da, 87% of errors positive), so a tight window
+# centred on zero rejects real ions wholesale -- at +/-0.05 Da it keeps only
+# 42% of them -- and tests calibration rather than reality. Instead the offset
+# and spread are MEASURED per group from the ions actually matched, and an ion
+# counts when it sits within TIGHT_MADS of that centre.
+#
+# The centre and MAD are pooled over every scored spectrum in a group (the
+# --ppm-by-col key, e.g. the arm), because calibration is a property of the
+# instrument, not of one scan. Estimating them per spectrum is too noisy: with
+# 6 matched ions the centre wobbles by +/-0.042 Da and the window keeps only
+# 65% of real ions, against 80% at 40 ions.
+#
+# TIGHT_MADS = 2 comes from a shifted-ladder decoy control on that dataset
+# (every b/y ion moved 11.5 Da, a mass no fragment has), which is where decoy
+# contamination is still low before it climbs steeply:
+#   HCD  2 MAD = +/-0.006 Da  73% of real ions, 0.6% decoy  (3 MAD: 0.6%)
+#   CID  2 MAD = +/-0.123 Da  78% of real ions, 4.9% decoy  (3 MAD: 8.2%,
+#                                                            4 MAD: 13.2%)
+TIGHT_MADS = 2.0
+# Floor, so a handful of ions agreeing by luck cannot collapse the window.
+TIGHT_MIN_DA = 0.005
+# Below this many matched ions the offset and MAD are not estimable; fall back
+# to the group's own tolerance and report nothing as loose-only.
+TIGHT_MIN_IONS = 4
+
+def ion_errors(peptide, mods, nterm, cterm, charge, obs_mz, *, fixed=None, window=0.6):
+    """Signed Da error of the nearest peak to each singly-charged b/y ion.
+
+    Only differences within +/-window are returned: beyond that the nearest
+    peak is unrelated and says nothing about calibration.
+    """
+    mods = ld.apply_fixed_mods(peptide, mods or {}, fixed or {})
+    t, o, z, mz = ld.theoretical_ladder(peptide, mods, nterm, cterm, int(charge))
+    mz = np.asarray(mz, dtype=float)[np.asarray(z) == 1]
+    obs = np.sort(np.asarray(obs_mz, dtype=float))
+    if not len(obs) or not len(mz):
+        return np.array([])
+    k = np.searchsorted(obs, mz)
+    lo = obs[np.clip(k - 1, 0, len(obs) - 1)]
+    hi = obs[np.clip(k, 0, len(obs) - 1)]
+    near = np.where(np.abs(lo - mz) <= np.abs(hi - mz), lo, hi)
+    d = near - mz
+    return d[np.abs(d) <= window]
+
+
+def tight_window(errors, mads=TIGHT_MADS, min_da=TIGHT_MIN_DA, min_ions=TIGHT_MIN_IONS):
+    """(centre, half-width) of the window real ions occupy, measured.
+
+    Ion trap error is offset from zero, so the centre is the median rather
+    than 0, and the width comes from the MAD of the ions themselves. Returns
+    None when too few ions make the estimate meaningless.
+    """
+    e = np.asarray(errors, dtype=float)
+    if len(e) < min_ions:
+        return None
+    centre = float(np.median(e))
+    mad = float(np.median(np.abs(e - centre)))
+    return centre, max(mads * mad, min_da)
 
 
 def nearest_in_reference_many(peptides, sequences, max_subs=1, exclude=None, log=None,
@@ -172,7 +229,7 @@ def nearest_in_reference(peptide, sequences, max_subs=1, exclude=None):
 
 def run(spec, psms, spectra, *, ppm=20.0, ppm_by=None, by_col=None,
         tol_da=None, tol_da_by=None, fixed=None, tol=0.005,
-        include_unique=False, near_twins=None, tight_tol=TIGHT_TOL_DA, log=None):
+        include_unique=False, near_twins=None, tight_mads=TIGHT_MADS, log=None):
     """One row per ambiguous (entry, peptide) pair.
 
     spec    specificity output (needs matched_entry_peptide, twin_peptide)
@@ -190,6 +247,26 @@ def run(spec, psms, spectra, *, ppm=20.0, ppm_by=None, by_col=None,
     if not include_unique:
         sel &= ~spec["specificity"].astype(str).str.startswith("Unique")
     amb = spec[sel]
+    # Pool the fragment error over every spectrum of a group first, so the
+    # tight window reflects the instrument rather than one short peptide.
+    pooled = defaultdict(list)
+    for h in psms.itertuples(index=False):
+        try:
+            mz = src.get(str(h.file), int(h.scan))
+        except Exception:
+            continue
+        k = getattr(h, by_col, None) if by_col else None
+        pooled[k].extend(ion_errors(h.peptide, h.mods, h.nterm, h.cterm,
+                                    h.charge, mz, fixed=fixed).tolist())
+    windows = {k: tight_window(v, mads=tight_mads) for k, v in pooled.items()}
+    if log:
+        for k, w in sorted(windows.items(), key=lambda x: str(x[0])):
+            if w:
+                log(f"  tight window [{k}]: {w[0]:+.4f} +/- {w[1]:.4f} Da "
+                    f"from {len(pooled[k])} matched ions")
+            else:
+                log(f"  tight window [{k}]: too few ions; falling back to the "
+                    f"group tolerance")
     rows = []
     for r in amb.itertuples(index=False):
         queries = str(getattr(r, "matched_entry_peptide", "") or "").split(SEP)
@@ -223,12 +300,21 @@ def run(spec, psms, spectra, *, ppm=20.0, ppm_by=None, by_col=None,
                 da = tol_da if tol_da_by is None else tol_da_by.get(key, tol_da)
                 seen |= observed_ions(h.peptide, h.mods, h.nterm, h.cterm,
                                       h.charge, mz, fixed=fixed, ppm=p, tol_da=da)
-                # score again tight, to separate real ions from peaks the loose
-                # window happened to cover (see TIGHT_TOL_DA)
-                tight_seen |= observed_ions(
-                    h.peptide, h.mods, h.nterm, h.cterm, h.charge, mz, fixed=fixed,
-                    ppm=min(p, 20.0),
-                    tol_da=min(da, tight_tol) if da is not None else None)
+                # Score again inside the window real ions actually occupy in
+                # THIS spectrum, measured rather than assumed: ion trap error
+                # is offset from zero, so a tight window centred on 0 would
+                # reject real ions and test calibration instead of reality.
+                win = windows.get(key)
+                if win is None:              # too few ions to estimate; do not
+                    tight_seen |= observed_ions(   # invent a verdict from noise
+                        h.peptide, h.mods, h.nterm, h.cterm, h.charge, mz,
+                        fixed=fixed, ppm=p, tol_da=da)
+                else:
+                    centre, half = win
+                    tight_seen |= observed_ions(
+                        h.peptide, h.mods, h.nterm, h.cterm, h.charge,
+                        np.asarray(mz, dtype=float) - centre,
+                        fixed=fixed, ppm=p, tol_da=half)
                 scanned += 1
             got = [n for n in names if (n[0], int(n[1:])) in seen]
             tight = [n for n in got if (n[0], int(n[1:])) in tight_seen]
@@ -280,7 +366,7 @@ DICTIONARY = [
     ("discriminating_ions", "Which ions those are, e.g. b6;y5"),
     ("n_observed_discriminating", "How many of them matched a peak in this entry's own spectra"),
     ("observed_discriminating_ions", "Which ones were observed"),
-    ("n_observed_tight", f"How many survive a tight tolerance (<= {TIGHT_TOL_DA} Da). Only these count toward the verdict"),
+    ("n_observed_tight", f"How many sit within {TIGHT_MADS} MAD of the error centre measured in that spectrum. Only these count toward the verdict"),
     ("observed_loose_only_ions", "Seen at the run's tolerance but NOT when tightened: likely unrelated peaks, not evidence"),
     ("n_spectra_scored", "PSMs found for this peptide and read from the spectrum files"),
     ("discrimination_verdict", "resolved (all seen) / partly resolved / not resolved / "
