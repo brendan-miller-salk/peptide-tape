@@ -1,4 +1,4 @@
-"""Command line: peptape {count,specificity,ladder,cds-overlap,rollup} ..."""
+"""Command line: peptape {count,specificity,ladder,discriminate,cds-overlap,rollup} ..."""
 from __future__ import annotations
 
 import argparse
@@ -14,6 +14,16 @@ from .io import add_query_args, query_from_args, read_table
 
 def _log(msg):
     print(msg, file=sys.stderr, flush=True)
+
+
+def _spectra_files(paths):
+    """mzML/MGF under the given files or directories, searched recursively."""
+    out = []
+    for d in paths:
+        d = Path(d)
+        out.extend(sorted(d.rglob("*")) if d.is_dir() else [d])
+    return [p for p in out
+            if p.name.lower().endswith((".mzml", ".mgf", ".mzml.gz", ".mgf.gz"))]
 
 
 def _write(df, path):
@@ -63,8 +73,7 @@ def cmd_ladder(a):
     norm = norm[norm.peptide.isin(wanted)]
     _log(f"{len(norm):,} PSMs for {norm.peptide.nunique():,} of {len(wanted):,} query peptides")
     cands = ld.select_candidates(norm, a.max_candidates, lock_to_top=not a.no_lock)
-    files = [p for d in a.spectra for p in (sorted(Path(d).glob("*")) if Path(d).is_dir() else [Path(d)])
-             if p.name.lower().endswith((".mzml", ".mgf", ".mzml.gz", ".mgf.gz"))]
+    files = _spectra_files(a.spectra)
     window = ld.REPORTER_WINDOWS[a.label] if a.reporter_window is None else tuple(a.reporter_window)
     scored = ld.score_candidates(cands, ld.SpectrumSource(files), fixed=ld.parse_fixed(a.fixed_mod),
                                  ppm=a.ppm, window=window, consec=a.consec,
@@ -74,6 +83,31 @@ def cmd_ladder(a):
     per_pep = ld.best_per_peptide(scored, a.consec)
     _write(per_pep, out / "ladder_peptides.csv")
     _write(ld.rollup_proteins(q, per_pep, a.consec), out / "ladder_proteins.csv")
+
+
+# ------------------------------------------------------------ discriminate
+def cmd_discriminate(a):
+    from . import discriminate as dc
+    from . import ladder as ld
+    spec = read_table(a.specificity)
+    psm = pd.concat([read_table(p) for p in a.psms], ignore_index=True)
+    if a.psm_filter:
+        psm = psm.query(a.psm_filter, engine="python")
+    keep = [c for c in (a.ppm_by_col,) if c and c in psm.columns]
+    norm = ld.normalize_psms(psm, a.preset, peptide=a.psm_peptide_col, charge=a.psm_charge_col,
+                             score=a.psm_score_col, file=a.psm_file_col, scan=a.psm_scan_col,
+                             modseq=a.psm_modseq_col, mods_format=a.mods_format)
+    for c in keep:                      # normalize_psms drops extra columns
+        norm[c] = psm[c].values[:len(norm)] if len(psm) == len(norm) else None
+    ppm_by = None
+    if a.ppm_by:
+        ppm_by = {k: float(v) for k, v in (x.split("=", 1) for x in a.ppm_by)}
+    out = dc.run(spec, norm, _spectra_files(a.spectra), ppm=a.ppm, ppm_by=ppm_by,
+                 by_col=a.ppm_by_col, fixed=ld.parse_fixed(a.fixed_mod),
+                 tol=a.ion_tol, log=_log)
+    _write(out, a.out)
+    if len(out):
+        _log(out.discrimination_verdict.str.split(":").str[0].value_counts().to_string())
 
 
 # ------------------------------------------------------------ cds overlap
@@ -171,6 +205,27 @@ def main(argv=None):
     s.add_argument("--no-lock", action="store_true", help="do not restrict candidates to the top PSM's charge/form")
     s.add_argument("--outdir", required=True)
     s.set_defaults(func=cmd_ladder)
+
+    s = sub.add_parser("discriminate",
+                       help="which b/y ions separate an ambiguous peptide from its twin, and were they seen?")
+    s.add_argument("--specificity", required=True, help="specificity output (CSV/TSV)")
+    s.add_argument("--psms", nargs="+", required=True)
+    s.add_argument("--preset", choices=["fragpipe", "generic"], default="generic")
+    s.add_argument("--psm-filter", default=None)
+    for c in ("peptide", "charge", "score", "file", "scan", "modseq"):
+        s.add_argument(f"--psm-{c}-col", default=None)
+    s.add_argument("--mods-format", default=None, choices=["fragpipe", "delta", "total"])
+    s.add_argument("--spectra", nargs="+", required=True, help="mzML/MGF files or directories")
+    s.add_argument("--fixed-mod", nargs="*", default=["C=57.02146"])
+    s.add_argument("--ppm", type=float, default=20.0)
+    s.add_argument("--ppm-by", nargs="*", default=None, metavar="KEY=PPM",
+                   help="per-group tolerance, e.g. hcd=20 cid=400, with --ppm-by-col")
+    s.add_argument("--ppm-by-col", default=None,
+                   help="PSM column holding the --ppm-by key (e.g. an acquisition-mode column)")
+    s.add_argument("--ion-tol", type=float, default=0.005,
+                   help="Da; two ions count as the same mass within this")
+    s.add_argument("--out", required=True)
+    s.set_defaults(func=cmd_discriminate)
 
     s = sub.add_parser("cds-overlap", help="do peptides sit on annotated CDS nucleotides?")
     add_query_args(s)
