@@ -1,0 +1,181 @@
+"""Unit tests on small synthetic inputs. Run: pytest tests/test_units.py"""
+import numpy as np
+import pandas as pd
+import pytest
+
+from peptape import cds_overlap as co
+from peptape import io, ladder as ld
+from peptape import specificity as sp
+from peptape.count import run as count_run
+
+
+# ------------------------------------------------------------------ io
+def test_parse_peptide_cell():
+    assert io.parse_peptide_cell("['AAK', 'LLR']") == ["AAK", "LLR"]
+    assert io.parse_peptide_cell("AAK;LLR") == ["AAK", "LLR"]
+    assert io.parse_peptide_cell("K.AAM[15.99]K.L") == ["AAMK"]
+    assert io.parse_peptide_cell(np.nan) == []
+
+
+# ---------------------------------------------------------------- count
+def test_count_sites_collapse_met_and_nested():
+    q = pd.DataFrame({"protein_id": ["a"], "peptides": [["MPEPTIDEK", "PEPTIDEK", "PEPTIDEKLLR", "GGGR"]]})
+    r = count_run(q).iloc[0]
+    assert r.n_peptides == 4 and r.n_sites == 2
+
+
+# --------------------------------------------------------------- ladder
+def _spectrum_for(peptide, mods, nterm, charge, keep=None):
+    t, o, z, mz = ld.theoretical_ladder(peptide, mods, nterm, 0.0, charge)
+    sel = np.ones(len(mz), bool) if keep is None else keep(t, o, z)
+    return mz[sel]
+
+
+def test_ladder_full_coverage():
+    pep = "PEPTIDEK"
+    obs = _spectrum_for(pep, {}, 0.0, 2)
+    c = ld.score_psm(pep, {}, 0.0, 0.0, 2, obs)
+    assert c["full_b"] and c["full_y"] and c["full_by_union"] and c["consec5"]
+    assert c["by_union_coverage_pct"] == 100.0
+
+
+def test_ladder_partial_and_union():
+    pep = "PEPTIDEKAR"                                    # 9 cleavage sites
+    obs = _spectrum_for(pep, {}, 0.0, 2, keep=lambda t, o, z: ((t == "b") & (o <= 4)) | ((t == "y") & (o <= 5)))
+    c = ld.score_psm(pep, {}, 0.0, 0.0, 2, obs)
+    assert not c["full_b"] and not c["full_y"]
+    assert c["full_by_union"]                             # b1-4 + y1-5 cover sites 1-4 and 5-9
+    assert c["longest_by_run"] == 5 and c["consec5"]
+
+
+def test_ladder_reporter_window_masks_ions():
+    pep = "GAGAK"
+    obs = _spectrum_for(pep, {}, 0.0, 2)
+    c_none = ld.score_psm(pep, {}, 0.0, 0.0, 2, obs, window=None)
+    c_tmt = ld.score_psm(pep, {}, 0.0, 0.0, 2, obs, window=(125.5, 131.5))
+    assert c_tmt["n_ions_matched"] <= c_none["n_ions_matched"]
+    # b2 of GA = 129.07 sits in the TMT window
+    assert c_none["full_b"] and not c_tmt["full_b"]
+
+
+def test_ppm_tolerance():
+    pep = "PEPTIDEK"
+    obs = _spectrum_for(pep, {}, 0.0, 2) * (1 + 30e-6)      # 30 ppm off
+    assert ld.score_psm(pep, {}, 0.0, 0.0, 2, obs, ppm=20)["n_ions_matched"] == 0
+    assert ld.score_psm(pep, {}, 0.0, 0.0, 2, obs, ppm=40)["full_b"]
+
+
+def test_mod_parsers_agree():
+    m1, nt1, _ = ld.parse_fragpipe_mods("N-term(229.1629),4M(15.9949)", "PEPMK")
+    p, m2, nt2, _ = ld.parse_modified_sequence("n[229.1629]PEPM[15.9949]K", "delta")
+    p3, m3, nt3, _ = ld.parse_modified_sequence("n[230.1702]PEPM[147.0354]K", "total")
+    assert p == p3 == "PEPMK" and m1 == m2 and nt1 == nt2
+    assert abs(m3[3] - 15.9949) < 1e-3 and abs(nt3 - 229.1629) < 1e-3
+
+
+def test_fragpipe_mod_residue_check():
+    with pytest.raises(ValueError):
+        ld.parse_fragpipe_mods("3C(57.02)", "PEPTIDE")
+
+
+def test_candidate_lock_and_best_per_criterion():
+    rows = pd.DataFrame({"peptide": ["AAK"] * 3, "charge": [2, 2, 3], "score": [10, 9, 8],
+                         "form": ["f2", "f2", "f3"], "file": "x", "scan": [1, 2, 3],
+                         "mods": [{}] * 3, "nterm": 0.0, "cterm": 0.0})
+    assert len(ld.select_candidates(rows, 5, lock_to_top=True)) == 2
+    assert len(ld.select_candidates(rows, 5, lock_to_top=False)) == 3
+    scored = pd.DataFrame({"peptide": ["X", "X"], "candidate_rank": [1, 2],
+                           "b_coverage_pct": [100, 50], "y_coverage_pct": [40, 100],
+                           "by_union_coverage_pct": [100, 100], "longest_by_run": [3, 6],
+                           "full_b": [True, False], "full_y": [False, True], "full_by_union": [True, True],
+                           "consec5": [False, True]})
+    b = ld.best_per_peptide(scored).iloc[0]
+    assert b.full_b and b.full_y and b.consec5 and b.longest_by_run == 6
+
+
+# ---------------------------------------------------------- specificity
+@pytest.fixture
+def ref_fasta(tmp_path):
+    f = tmp_path / "ref.fasta"
+    f.write_text(
+        ">sp|P1|FULL_HUMAN Full protein OS=Homo sapiens GN=GENEA\n"
+        "MSTQLLKAAAAWVTDEFGHIKLMNPQRSTVWY\n"
+        ">sp|P2|OTHER_HUMAN Other OS=Homo sapiens GN=GENEB\n"
+        "MKRWTSSGGYLPAEKFFFFR\n"
+        ">sp|P3|THIRD_HUMAN Third OS=Homo sapiens GN=GENEC\n"
+        "MAAAKDEFRQLLPFLVRGGG\n")
+    return str(f)
+
+
+def _classify(ref_fasta, peps, own="MXXXXXX", gene="GENEA", **kw):
+    sp._init([ref_fasta], r"GN=(\S+)", sp.Settings(**kw))
+    return sp.classify_protein(("q1", gene, own, peps))
+
+
+def test_unique(ref_fasta):
+    assert _classify(ref_fasta, ["NOTHEREPEPK"])["verdict"] == "unique"
+
+
+def test_shared_tryptic(ref_fasta):
+    r = _classify(ref_fasta, ["WTSSGGYLPAEK"], gene="GENEX")   # after K|R in P2, ends in K
+    assert r["verdict"] == "shared" and r["enzyme_status"] == "enzymatic"
+
+
+def test_fragment_same_vs_other_gene(ref_fasta):
+    assert _classify(ref_fasta, ["AAAAWVTDEF"], gene="GENEA")["verdict"] == "frag_same"
+    assert _classify(ref_fasta, ["AAAAWVTDEF"], gene="GENEZ")["verdict"] == "frag_other"
+
+
+def test_il_equivalence(ref_fasta):
+    r = _classify(ref_fasta, ["WTSSGGYIPAEK"], gene="GENEX")
+    assert r["match_type"] == "identical_except_IL"
+
+
+def test_same_mass_rearranged(ref_fasta):
+    r = _classify(ref_fasta, ["QLLFPLVR"], gene="GENEX")        # FP <-> PF vs QLLPFLVR in P3
+    assert r["verdict"] == "same_mass" and r["differences"] == "FP4-5PF"
+    assert r["n_fragment_ions_that_distinguish"] > 0
+
+
+def test_deamidation(ref_fasta):
+    r = _classify(ref_fasta, ["AAAKNEFR"], gene="GENEX")         # N->D vs AAAKDEFR
+    assert r["verdict"] == "deamid"
+
+
+def test_met_clip(ref_fasta):
+    # STQLLK starts at residue 2 after Met1 of P1 and ends in K
+    assert _classify(ref_fasta, ["STQLLK"], gene="GENEX", met_clip=True)["verdict"] == "shared"
+    assert _classify(ref_fasta, ["STQLLK"], gene="GENEX", met_clip=False)["verdict"] == "frag_other"
+
+
+def test_self_excluded(ref_fasta):
+    own = "MKRWTSSGGYLPAEKFFFFR"                                  # identical to P2
+    assert _classify(ref_fasta, ["WTSSGGYLPAEK"], own=own, gene="GENEB")["verdict"] == "unique"
+
+
+def test_partial(ref_fasta):
+    r = _classify(ref_fasta, ["WTSSGGYLPAEK", "NOTHEREPEPK"], gene="GENEX")
+    assert r["specificity"].endswith("(partial)") and r["peptides_with_match"] == "some"
+
+
+# ---------------------------------------------------------- cds overlap
+def test_peptide_blocks_plus_and_minus():
+    blocks = [(100, 106), (200, 212)]                 # 18 nt = 6 aa, spliced after aa 2
+    assert co.peptide_blocks(blocks, "+", 1, 3) == [(103, 106), (200, 203)]
+    assert co.peptide_blocks(blocks, "-", 0, 2) == [(206, 212)]
+    assert co.peptide_blocks(blocks, "-", 3, 6) == [(100, 106), (200, 203)]
+
+
+def test_cds_overlap_end_to_end():
+    query = pd.DataFrame({"protein_id": ["orf1"], "sequence": ["MAKLRG"],
+                          "gene_name": [""], "peptides": [["AK", "LRG"]]})
+    orfs = {"orf1": ("chr1", "+", [(100, 118)])}
+    placed = co.place_peptides(query, orfs)
+    merged = co.merge_intervals({"ann": ("chr1", "+", [(109, 150)])})
+    summary, pep = co.run(placed, merged)
+    assert summary.status.iloc[0] == "Some peptides"
+    assert pep.set_index("peptide").overlap_nt.to_dict() == {"AK": 0, "LRG": 9}
+    # opposite strand only counts with strand='both'
+    merged_minus = co.merge_intervals({"ann": ("chr1", "-", [(100, 118)])})
+    assert co.run(placed, merged_minus)[0].status.iloc[0] == "No peptides"
+    assert co.run(placed, merged_minus, strand_mode="both")[0].status.iloc[0] == "All peptides"

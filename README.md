@@ -1,1 +1,264 @@
 # peptide-tape
+
+Peptide-evidence filters for proteogenomic identifications of novel ORFs and
+microproteins. It asks four questions of every protein a search credits with
+peptides:
+
+| Command | Question | Main output columns |
+| --- | --- | --- |
+| `count` | How many distinct peptides support it? | `n_peptides`, `n_sites`, `ge2_peptides` ... |
+| `ladder` | Does at least one PSM show a convincing b/y fragment-ion ladder? | `any_consec5`, `any_full_by_union`, `any_full_b`, `any_full_y` |
+| `specificity` | Could another protein in the reference proteome explain the same peptides? | `specificity` (Unique / Shared peptide / Possible fragment · same gene / · other protein / Same-mass peptide elsewhere / Deamidation-only match) |
+| `cds-overlap` | Do the peptides sit on nucleotides that already encode an annotated CDS? | `status` (All / Some / No peptides) |
+| `rollup` | Join the four into one table, one row per protein. | |
+
+These are the four filter groups of the Brain Microprotein Atlas dashboard
+(Peptide Evidence, Fragment-Ion Coverage, Peptide Specificity, Peptides on
+Annotated CDS), extracted from the atlas code
+([brain-microprotein-atlas](https://github.com/brendan-miller-salk/brain-microprotein-atlas))
+so that they run on any search engine's output, any reference proteome and any
+genome annotation.
+
+## Install
+
+```bash
+git clone https://github.com/brendan-miller-salk/peptide-tape && cd peptide-tape
+pip install -e .              # count, specificity, cds-overlap, rollup (pandas, numpy)
+pip install -e ".[spectra]"   # + ladder (pyteomics, psims, lxml for mzML/MGF)
+pip install -e ".[test]"      # + pytest
+```
+
+Python 3.9 or later.
+
+## Input contract
+
+Every command reads the same **query table**: the proteins under evaluation and
+their detected peptides. Either form works:
+
+- **Wide**: one row per protein, all peptides in one cell. The cell can be a list
+  literal (`['AAK', 'LLR']`) or delimited by `;`, `,` or `|`.
+- **Long** (`--long`): one row per protein-peptide pair. A search engine's
+  peptide or PSM report can be used directly.
+
+Column names are options: `--protein-col`, `--peptide-col`, `--sequence-col`,
+`--gene-col`. Peptides are stripped of modifications and flanking residues. Use
+`--filter` to subset rows with a pandas query, for example
+`"Database != 'Swiss-Prot'"` or `"Probability >= 0.99"`.
+
+| Command | Also needs |
+| --- | --- |
+| `count` | nothing |
+| `ladder` | PSM table(s) and the spectra (mzML or MGF) |
+| `specificity` | protein sequences (column or `--proteins-fasta`); reference FASTA(s) |
+| `cds-overlap` | protein sequences; ORF CDS models (GTF or BED12); annotation GTF |
+
+Apply FDR and PSM gates before or through `--filter`. The package does not re-score identifications.
+
+## Quick start
+
+`bash examples/run_example.sh` builds a three-protein synthetic dataset and runs
+every command on it in a few seconds. Each example protein lands on a different
+verdict.
+
+FragPipe output, label-free, GENCODE annotation:
+
+```bash
+Q="--query peptide_table.csv --protein-col protein_id --peptide-col peptides --gene-col gene_name"
+
+peptape count       $Q --out out/counts.csv
+
+peptape ladder      $Q --psms fragpipe/psm.tsv --preset fragpipe \
+                        --spectra mzml/ --label none --outdir out/ladder
+
+peptape specificity $Q --reference UP000005640_with_isoforms.fasta.gz \
+                        --processes 8 --out out/specificity.csv
+
+peptape cds-overlap $Q --orf-gtf my_orfs.gtf --annotation-gtf gencode.v47.annotation.gtf \
+                        --exclude-source MyORFCaller --out out/cds_overlap.csv \
+                        --bed-out out/peptides.bed
+
+peptape rollup --counts out/counts.csv --ladder out/ladder/ladder_proteins.csv \
+                   --specificity out/specificity.csv --cds-overlap out/cds_overlap.csv \
+                   --out out/peptide_evidence.csv
+```
+
+`peptape <command> --help` lists every option. Defaults that matter are covered below.
+
+## What each filter does
+
+### count
+
+`n_peptides` counts distinct peptide sequences, as the atlas did. Missed-cleavage
+variants, Met± forms and nested peptides each count separately. `n_sites`
+collapses those to non-overlapping locations, which is the stricter count. Tier
+flags `ge{N}_peptides` and `ge{N}_sites` are written for each N in `--tiers`
+(default 2 3 4).
+
+### ladder
+
+For each PSM, the command builds the theoretical b/y ladder of the modified
+peptide: ordinals 1 to n−1, fragment charges 1 to max(1, z−1). Each ion is
+matched to the nearest observed peak within `--ppm` (default 20), and peaks may
+be shared. Peaks and ions inside the reporter-ion window (`--label tmt|tmtpro|itraq4|itraq8`
+or `--reporter-window LO HI`) are excluded. The coverage criteria are:
+
+- `full_b`, `full_y`: every b, or every y, ordinal is matched.
+- `full_by_union`: every cleavage site is covered by a b or a y ion.
+- `consec5`: a run of ≥5 consecutive b ions or ≥5 consecutive y ions. b and y
+  runs are not joined. `--consec` changes the run length.
+
+Candidates per peptide are the top `--max-candidates` PSMs by score (default 5).
+By default they are restricted to the top PSM's charge and modified form
+(`--no-lock` turns this off). Each criterion takes its best value over the
+candidates independently, so `full_b` and `full_y` can come from different PSMs.
+A protein passes a criterion if any of its peptides does. Outputs are
+`ladder_candidates.csv`, `ladder_peptides.csv` and `ladder_proteins.csv`.
+
+PSM formats:
+
+- `--preset fragpipe` reads `psm.tsv` directly: `Spectrum`, `Peptide`, `Charge`,
+  `Hyperscore`, `Assigned Modifications`.
+- `--preset generic` reads any table with `spectrum_file`, `scan`, `charge`,
+  `score`, and a `modified_sequence` holding bracketed mass deltas
+  (`n[229.16]PEPM[15.99]K`). Use `--mods-format total` if the brackets hold
+  total residue masses. Every column name can be overridden (`--psm-*-col`). Use
+  `--lower-score-better` for q-values or PEP.
+- Fixed modifications missing from the PSM table are added with `--fixed-mod`
+  (default `C=57.02146`, plus `K=tmt` etc. for labelled data).
+
+### specificity
+
+Each peptide is searched, with I = L, against every reference sequence except
+those identical to the query protein. The first hit wins, in this order:
+
+1. identical: `identical_except_IL` if the match holds only via I/L.
+2. same-mass rearranged: a 1- or 2-residue unit swapped for one with the same
+   elemental composition, e.g. GG↔N or FP↔PF.
+3. deamidation: a single N→D or Q→E.
+
+The enzyme status of the matching stretch in the reference protein then decides
+between two verdicts:
+
+- **Shared peptide**: the enzyme releases it from that protein too.
+- **Possible fragment**: it needs a non-enzymatic cut, so a strictly enzymatic
+  search credited it to the query, whose own start or stop supplied the cut.
+
+A fragment is "same gene" when a matching protein carries the query's
+`--gene-col` value. Gene names come from the FASTA header via `--gene-regex`,
+which defaults to UniProt's `GN=`.
+
+Use the reference the search used, plus anything else that could explain the
+spectra. Pass several FASTAs to include contaminants or the other novel ORFs.
+"Ambiguous" means unsupported by peptide specificity alone, not disproved.
+The test is theoretical, not spectral. A semi-specific re-search is the
+experimental test.
+
+Settings and their defaults:
+
+| Setting | Default | Atlas (`--legacy`) |
+| --- | --- | --- |
+| Enzyme | `--cleave-after KR`, no proline rule (`--not-before P` to add it) | same |
+| Initiator-Met clip: residue 2 after Met1 counts as an enzymatic N-terminus | on (`--no-met-clip`) | off. The atlas search clipped Met, the atlas flags did not |
+| Same-gene decided on | all matching genes (`--gene-cap N`) | first 8 alphabetically |
+| Distinguishing-ion tolerance | 0.005 Da | same |
+
+Runtime is about 0.8 s per protein with peptides, per process, against UniProt
+human with isoforms (250k distinct sequences). With `--processes 8`, 3,200
+proteins take about 8 minutes.
+
+### cds-overlap
+
+1. Each peptide is found in its ORF's protein sequence and mapped to genomic
+   blocks along the ORF's spliced CDS (`--orf-gtf`, matched on `--orf-id-attr`,
+   default `transcript_id`; or `--orf-bed`, BED12 with thick = CDS). Proteins with
+   no ORF model, or whose CDS length is not 3 × protein length (+3 when the stop
+   is included), get status `Not placed`.
+2. Annotated CDS come from `--annotation-gtf`. Records from your own ORF caller
+   are dropped with `--exclude-source`, and records whose id equals a query id
+   are dropped automatically. The rest are merged per chromosome and strand.
+3. A peptide overlaps when at least `--min-overlap-nt` (default 1) of its
+   nucleotides fall in that CDS, on the same strand (`--strand both` to include
+   the other), in any frame.
+
+Expect overlap for in-frame isoforms and internal ORFs. Upstream and downstream
+ORFs that sit clear of the main CDS should not overlap, which makes a useful
+sanity check. `--bed-out` writes the placed peptides as BED12 for a genome
+browser.
+
+## Validation
+
+`pytest tests/` runs 21 tests on synthetic inputs, plus a check of the ladder
+against the atlas's own functions when the atlas repo sits next to this folder
+(`ATLAS=../Github`).
+
+`tests/reproduce_atlas.py` reruns two filters on atlas data and compares the
+results with the tables the atlas ships:
+
+| Check | Result |
+| --- | --- |
+| `cds` with atlas inputs (pre-placed peptide BED + per-smORF CDS table) | 2,668 / 2,668 smORFs identical |
+| `cds` generic path: peptide placement from the ORF GTF | 3,268 / 3,268 peptides on identical genomic blocks |
+| `cds` generic path: overlap against the combined annotation GTF | 2,668 / 2,668 verdicts identical |
+| `ladder` vs atlas `theoretical_by_ladder` / `match_ladder` / `coverage_stats` | 300 / 300 random PSMs identical on every criterion and ion count |
+| `specificity --legacy` vs shipped flags, current UniProt (286k entries vs the atlas's 169,651) | 4,707 / 4,814 identical. All 107 differences go the way a larger reference should push them (74 unique→matched, 16 fragment→shared, 13 same-mass→identical); none ambiguous→unique |
+| `ladder` end-to-end on a real FragPipe run (label-free, Orbitrap Eclipse, 4 mzML, 7,426 PSMs) | runs in 1.6 s; 126 peptides, 88 proteins; mzML reader returns arrays identical to pyteomics |
+
+`count` matches the atlas by construction: it counts distinct sequences per
+protein.
+
+## Known limitations and open items
+
+- **ladder** has no PROSIT step. The atlas used PROSIT spectral angle to pick a
+  representative PSM and to grade spectra. This package scores every candidate
+  PSM on the ladder alone, which matches the atlas dashboard's "best candidate
+  per criterion" rollup. Spectral-angle grading would be a separate add-on
+  (Koina API).
+- **ladder** ignores neutral losses, isotope peaks and internal ions, as the atlas did.
+- **ladder** reads mzML and MGF. Scans are found from `scan=N` in the native ID
+  or the MGF `SCANS`/`TITLE`. Other vendors' ID schemes may need a small adapter
+  in `SpectrumSource`.
+- **specificity** results depend on the reference release. Record the release
+  (UniProt release number or download date) with every run.
+- **specificity** only tests exact-composition swaps. Near-isobaric pairs such
+  as K/Q (0.036 Da) are not considered. Raise `--max-unit` for longer swap units.
+- **cds-overlap** is frame-agnostic: it reports nucleotide overlap, not whether
+  the peptide is read in the annotated frame.
+- **cds-overlap**: an ORF whose own CDS is in the annotation GTF under a
+  different id from its query `protein_id` will overlap itself. Exclude it by
+  source or id.
+
+## Layout
+
+```
+peptape/
+  io.py           query table, FASTA, peptide parsing
+  count.py        peptide evidence
+  ladder.py       fragment-ion ladder, PSM normalization, mzML/MGF lookup
+  specificity.py  reference search, verdicts, twin peptides
+  cds_overlap.py  peptide placement, annotated-CDS overlap, BED12 export
+  rollup.py       join per-protein tables
+  cli.py          command line
+tests/
+  test_units.py            synthetic unit tests
+  test_ladder_vs_atlas.py  ladder vs the atlas implementation
+  reproduce_atlas.py       regression against shipped atlas tables
+```
+
+## Provenance
+
+The code is ported from the atlas repo,
+[brain-microprotein-atlas](https://github.com/brendan-miller-salk/brain-microprotein-atlas):
+
+| Package module | Atlas source |
+| --- | --- |
+| `specificity.py` | `Code/Peptide_specificity/make_peptide_flags.py` + `add_twin_peptides.py` |
+| `cds_overlap.py` | `Code/Peptide_specificity/peptide_cds_overlap.py`, plus `read_annotated_cds` in `Code/RP3_analysis/smorf_flank_psites.py` |
+| `ladder.py` | `theoretical_by_ladder`, `match_ladder` and `coverage_stats` in `Code/Peptide_TMT_analysis/prosit/prosit_pipeline.py`; rollup from `Results/microproteins_dashboard.py` |
+| `count.py` | `_count_peptides` in `Results/microproteins_dashboard.py` |
+
+Peptide placement in `cds_overlap.py` is new. The script that produced the
+atlas's `smorf_psm_genomic.bed` is not in that repo; this code reproduces it.
+
+## License
+
+MIT; see `LICENSE`.

@@ -1,0 +1,209 @@
+"""Command line: peptape {count,specificity,ladder,cds-overlap,rollup} ..."""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+import pandas as pd
+
+from . import __version__
+from .io import add_query_args, query_from_args, read_table
+
+
+def _log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def _write(df, path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(path, index=False)
+    _log(f"wrote {path} ({len(df):,} rows)")
+
+
+# ------------------------------------------------------------------ count
+def cmd_count(a):
+    from . import count
+    q = query_from_args(a, require_sequence=False)
+    _write(count.run(q, tuple(a.tiers)), a.out)
+
+
+# ------------------------------------------------------------ specificity
+def cmd_specificity(a):
+    from . import specificity as sp
+    q = query_from_args(a)
+    s = sp.Settings(cleave_after=a.cleave_after, not_before=a.not_before, met_clip=not a.no_met_clip,
+                    max_unit=a.max_unit, deamidation=not a.no_deamidation, ion_tol=a.ion_tol,
+                    gene_cap=a.gene_cap, list_cap=a.list_cap)
+    if a.legacy:
+        s.met_clip, s.gene_cap = False, 8
+    t0 = time.time()
+    out = sp.run(q, [str(f) for f in a.reference], s, gene_regex=a.gene_regex, processes=a.processes, log=_log)
+    _write(out, a.out)
+    _write(pd.DataFrame(sp.DICTIONARY, columns=["column", "meaning"]),
+           Path(a.out).with_name(Path(a.out).stem + "_dictionary.csv"))
+    _log(out.specificity.value_counts().to_string())
+    _log(f"{time.time() - t0:.0f} s")
+
+
+# ----------------------------------------------------------------- ladder
+def cmd_ladder(a):
+    from . import ladder as ld
+    q = query_from_args(a, require_sequence=False)
+    wanted = {p for ps in q.peptides for p in ps}
+    psm = pd.concat([read_table(p) for p in a.psms], ignore_index=True)
+    if a.psm_filter:
+        psm = psm.query(a.psm_filter, engine="python")
+    norm = ld.normalize_psms(psm, a.preset, peptide=a.psm_peptide_col, charge=a.psm_charge_col,
+                             score=a.psm_score_col, file=a.psm_file_col, scan=a.psm_scan_col,
+                             modseq=a.psm_modseq_col, mods_format=a.mods_format,
+                             **({"higher_better": False} if a.lower_score_better else {}))
+    norm = norm[norm.peptide.isin(wanted)]
+    _log(f"{len(norm):,} PSMs for {norm.peptide.nunique():,} of {len(wanted):,} query peptides")
+    cands = ld.select_candidates(norm, a.max_candidates, lock_to_top=not a.no_lock)
+    files = [p for d in a.spectra for p in (sorted(Path(d).glob("*")) if Path(d).is_dir() else [Path(d)])
+             if p.name.lower().endswith((".mzml", ".mgf", ".mzml.gz", ".mgf.gz"))]
+    window = ld.REPORTER_WINDOWS[a.label] if a.reporter_window is None else tuple(a.reporter_window)
+    scored = ld.score_candidates(cands, ld.SpectrumSource(files), fixed=ld.parse_fixed(a.fixed_mod),
+                                 ppm=a.ppm, window=window, consec=a.consec,
+                                 max_frag_charge=a.max_frag_charge, log=_log)
+    out = Path(a.outdir)
+    _write(scored, out / "ladder_candidates.csv")
+    per_pep = ld.best_per_peptide(scored, a.consec)
+    _write(per_pep, out / "ladder_peptides.csv")
+    _write(ld.rollup_proteins(q, per_pep, a.consec), out / "ladder_proteins.csv")
+
+
+# ------------------------------------------------------------ cds overlap
+def cmd_cds(a):
+    from . import cds_overlap as co
+    q = query_from_args(a)
+    if a.peptide_bed:
+        placed = co.read_peptide_bed(a.peptide_bed, a.bed_name_sep)
+    else:
+        if a.orf_gtf:
+            orfs = co.read_gtf_cds(a.orf_gtf, id_attr=a.orf_id_attr)
+        else:
+            orfs = co.read_bed12_cds(a.orf_bed)
+        placed = co.place_peptides(q, orfs, log=_log)
+    if a.annotated_cds_table:   # atlas regression: merged CDS per ORF, 'start-end;...'
+        t = pd.read_csv(a.annotated_cds_table, usecols=["gene_id", "annotated_cds"])
+        merged = {}
+        for g, s in zip(t.gene_id, t.annotated_cds):
+            cs = sorted(tuple(map(int, b.split("-"))) for b in s.split(";")) if isinstance(s, str) and s else []
+            merged[g] = ([x for x, _ in cs], [y for _, y in cs])
+        placed = placed[placed.protein_id.isin(merged)]
+        summary, pep = co.run(placed, merged, min_overlap_nt=a.min_overlap_nt)
+    else:
+        recs = co.read_gtf_cds(a.annotation_gtf, id_attr=a.annotation_id_attr,
+                               exclude_sources=set(a.exclude_source or []),
+                               attr_filter=tuple(a.annotation_filter) if a.annotation_filter else None)
+        merged = co.merge_intervals(recs, exclude_ids=set(q.protein_id) if not a.keep_self else ())
+        summary, pep = co.run(placed, merged, strand_mode=a.strand, min_overlap_nt=a.min_overlap_nt)
+    _write(summary, a.out)
+    if a.peptides_out:
+        _write(pep.assign(blocks=pep.blocks.map(lambda b: ";".join(f"{x}-{y}" for x, y in b) if b else "")),
+               a.peptides_out)
+    if a.bed_out:
+        co.write_bed12(pep, a.bed_out)
+        _log(f"wrote {a.bed_out}")
+    _log(summary.status.value_counts().to_string())
+
+
+# ----------------------------------------------------------------- rollup
+def cmd_rollup(a):
+    from . import rollup
+    _write(rollup.run({"counts": a.counts, "ladder": a.ladder, "specificity": a.specificity,
+                       "cds_overlap": a.cds_overlap}), a.out)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="peptape", description=__doc__)
+    p.add_argument("--version", action="version", version=__version__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("count", help="peptides per protein (distinct sequences and independent sites)")
+    add_query_args(s)
+    s.add_argument("--tiers", type=int, nargs="+", default=[2, 3, 4])
+    s.add_argument("--out", required=True)
+    s.set_defaults(func=cmd_count)
+
+    s = sub.add_parser("specificity", help="could another reference protein explain the peptides?")
+    add_query_args(s)
+    s.add_argument("--reference", nargs="+", required=True, type=Path,
+                   help="reference proteome FASTA(s), e.g. UniProt incl. isoforms (+ contaminants)")
+    s.add_argument("--gene-regex", default=r"GN=(\S+)", help="header regex for the gene name (group 1)")
+    s.add_argument("--cleave-after", default="KR")
+    s.add_argument("--not-before", default="", help="'P' to apply the proline rule")
+    s.add_argument("--no-met-clip", action="store_true", help="do not treat residue 2 after Met1 as a cleavage site")
+    s.add_argument("--max-unit", type=int, default=2, help="residues per same-composition swap unit")
+    s.add_argument("--no-deamidation", action="store_true")
+    s.add_argument("--ion-tol", type=float, default=0.005, help="Da, for distinguishing-ion counts")
+    s.add_argument("--gene-cap", type=int, default=None, help="decide same-gene on the first N genes only")
+    s.add_argument("--list-cap", type=int, default=8)
+    s.add_argument("--legacy", action="store_true", help="atlas settings: no Met clip, same-gene from first 8 genes")
+    s.add_argument("--processes", type=int, default=1)
+    s.add_argument("--out", required=True)
+    s.set_defaults(func=cmd_specificity)
+
+    s = sub.add_parser("ladder", help="b/y fragment-ion ladder coverage from PSMs + spectra")
+    add_query_args(s)
+    s.add_argument("--psms", nargs="+", required=True, help="PSM table(s), e.g. FragPipe psm.tsv")
+    s.add_argument("--preset", choices=["fragpipe", "generic"], default="generic")
+    s.add_argument("--psm-filter", default=None, help="pandas query on the raw PSM table, e.g. 'Purity >= 0.5'")
+    for c in ("peptide", "charge", "score", "file", "scan", "modseq"):
+        s.add_argument(f"--psm-{c}-col", default=None)
+    s.add_argument("--mods-format", default=None, choices=["fragpipe", "delta", "total"],
+                   help="fragpipe = Assigned Modifications; delta/total = bracketed masses in --psm-modseq-col")
+    s.add_argument("--lower-score-better", action="store_true", help="e.g. q-value or PEP as the score")
+    s.add_argument("--spectra", nargs="+", required=True, help="mzML/MGF files or directories")
+    s.add_argument("--label", choices=["none", "tmt", "tmtpro", "itraq4", "itraq8"],
+                   default="none", help="sets the reporter-ion window that is masked")
+    s.add_argument("--reporter-window", type=float, nargs=2, default=None, metavar=("LO", "HI"))
+    s.add_argument("--fixed-mod", nargs="*", default=["C=57.02146"],
+                   help="RESIDUE=MASS or RESIDUE=tmt|tmtpro|itraq4|itraq8, added where no mod is assigned")
+    s.add_argument("--ppm", type=float, default=20.0)
+    s.add_argument("--max-frag-charge", type=int, default=None, help="default: precursor charge - 1 (min 1)")
+    s.add_argument("--consec", type=int, default=5, help="run length for the consecutive-ion criterion")
+    s.add_argument("--max-candidates", type=int, default=5)
+    s.add_argument("--no-lock", action="store_true", help="do not restrict candidates to the top PSM's charge/form")
+    s.add_argument("--outdir", required=True)
+    s.set_defaults(func=cmd_ladder)
+
+    s = sub.add_parser("cds-overlap", help="do peptides sit on annotated CDS nucleotides?")
+    add_query_args(s)
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--orf-gtf", help="GTF of the query ORFs' CDS")
+    g.add_argument("--orf-bed", help="BED12 of the query ORFs (name = protein_id; thick = CDS)")
+    g.add_argument("--peptide-bed", help="pre-placed peptides, BED12 name '<protein_id>|<PEPTIDE>'")
+    s.add_argument("--orf-id-attr", default="transcript_id", help="GTF attribute equal to protein_id")
+    s.add_argument("--bed-name-sep", default="|")
+    a2 = s.add_mutually_exclusive_group(required=True)
+    a2.add_argument("--annotation-gtf", help="reference annotation GTF (e.g. GENCODE)")
+    a2.add_argument("--annotated-cds-table", help="atlas regression only: smorf_flank_structure.csv")
+    s.add_argument("--annotation-id-attr", default="transcript_id")
+    s.add_argument("--exclude-source", nargs="*", help="GTF sources that are not annotation (e.g. your ORF caller)")
+    s.add_argument("--annotation-filter", nargs=2, metavar=("ATTR", "REGEX"),
+                   help="keep only annotation CDS whose ATTR matches REGEX, e.g. tag 'Ensembl_canonical'")
+    s.add_argument("--keep-self", action="store_true", help="do not drop annotation records whose id is a query id")
+    s.add_argument("--strand", choices=["same", "both"], default="same")
+    s.add_argument("--min-overlap-nt", type=int, default=1)
+    s.add_argument("--out", required=True)
+    s.add_argument("--peptides-out", help="per-peptide table with genomic blocks")
+    s.add_argument("--bed-out", help="placed peptides as BED12")
+    s.set_defaults(func=cmd_cds)
+
+    s = sub.add_parser("rollup", help="join per-protein outputs into one table")
+    for n in ("counts", "ladder", "specificity", "cds-overlap"):
+        s.add_argument(f"--{n}", type=Path, default=None)
+    s.add_argument("--out", required=True)
+    s.set_defaults(func=cmd_rollup)
+
+    a = p.parse_args(argv)
+    a.func(a)
+
+
+if __name__ == "__main__":
+    main()

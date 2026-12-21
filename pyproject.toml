@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "peptide-tape"
+version = "0.1.0"
+description = "Peptide-evidence filters for proteogenomic novel-ORF / microprotein identifications"
+requires-python = ">=3.9"
+dependencies = ["pandas>=1.5", "numpy>=1.22"]
+
+[project.optional-dependencies]
+spectra = ["pyteomics>=4.6", "lxml", "psims"]   # ladder: reading mzML / MGF
+test = ["pytest"]
+
+[project.scripts]
+peptape = "peptape.cli:main"
+
+[tool.setuptools]
+packages = ["peptape"]
