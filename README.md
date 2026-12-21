@@ -2,7 +2,7 @@
 
 Peptide-evidence filters for proteogenomic identifications of novel ORFs and
 microproteins. It asks four questions of every protein a search credits with
-peptides:
+peptides, and measures the tolerances those questions depend on:
 
 | Command | Question | Main output columns |
 | --- | --- | --- |
@@ -11,6 +11,7 @@ peptides:
 | `specificity` | Could another protein in the reference proteome explain the same peptides? | `specificity` (Unique / Shared peptide / Possible fragment · same gene / · other protein / Same-mass peptide elsewhere / Deamidation-only match) |
 | `cds-overlap` | Do the peptides sit on nucleotides that already encode an annotated CDS? | `status` (All / Some / No peptides) |
 | `discriminate` | For an ambiguous peptide, which b/y ions separate it from its twin, and were they observed? | `n_discriminating`, `discriminating_ions`, `observed_discriminating_ions`, `discrimination_verdict` |
+| `calibrate` | What are this instrument's fragment errors, and which tolerance and verification window do they justify? | `centre_da`, `mad_da`, `shape` (da / ppm), decoy sweep, near-cognate chance by length |
 | `rollup` | Join the per-protein tables into one, one row per protein. | |
 
 These are the four filter groups of the Brain Microprotein Atlas dashboard
@@ -53,6 +54,7 @@ Column names are options: `--protein-col`, `--peptide-col`, `--sequence-col`,
 | `specificity` | protein sequences (column or `--proteins-fasta`); reference FASTA(s) |
 | `cds-overlap` | protein sequences; ORF CDS models (GTF or BED12); annotation GTF |
 | `discriminate` | the `specificity` output; PSM table(s) and the spectra |
+| `calibrate` | PSM table(s) and the spectra; optionally a reference FASTA |
 
 Apply FDR and PSM gates before or through `--filter`. The package does not re-score identifications.
 
@@ -127,6 +129,8 @@ PSM formats:
   `--lower-score-better` for q-values or PEP.
 - Fixed modifications missing from the PSM table are added with `--fixed-mod`
   (default `C=57.02146`, plus `K=tmt` etc. for labelled data).
+
+Each scored PSM (`ladder_candidates.csv`) also records **which** ions matched and how far off each sat: `b_ions`, `y_ions`, `ion_errors` (`b2:+0.188;b3:+0.143;…`) and `ion_error_mad`. The per-peptide and per-protein tables carry them forward as `best_*` for the best-covered PSM, with `best_peptide`, `best_file` and `best_scan` naming it, so a coverage number can be checked against the ions behind it. Read `ion_error_mad` next to `calibrate`'s `mad_da` for the arm: a matched set whose spread is at or below the instrument's is one real series; a wider scatter is chance peaks that happened to fall in the window.
 
 ### specificity
 
@@ -224,6 +228,8 @@ For each entry `specificity` did not call `Unique`, it recomputes the singly-cha
 
 **High ladder coverage does not imply resolution.** A peptide can cover 92% of its ladder and still be unresolved when the one ion that differs is the one not seen; a letter-identical twin has no distinguishing ion at any coverage. Conversely a 2-ion difference fully observed settles the question, however sparse the rest of the ladder.
 
+`discriminating_ion_errors` lists the signed error of every observed distinguishing ion, `discriminating_ion_mad` their spread, and `verify_windows` the measured window each group's ions were judged against. These are the columns that separate a real series from an imitation: six ions within 0.02 Da of the arm's offset are real; nine scattered across the window are not, however consecutive they look.
+
 `n_discriminating` reproduces `specificity`'s own `n_fragment_ions_that_distinguish` — a unit test asserts the two agree — and adds which ions they are.
 
 #### Tolerance: ion trap error is constant in Da, not ppm
@@ -278,6 +284,30 @@ Two guards keep this honest:
 The search scans the reference once for all peptides, with a pigeonhole prefilter: with ≤ *k* substitutions, a peptide split into *k*+1 chunks must match one chunk exactly, so only sequences containing some chunk need the full comparison. On 92 peptides against 294k sequences this ran in ~42 s rather than ~70 min.
 
 **A near-cognate hit is not a refutation.** It means a competitor exists that a same-mass search could not see; the ion test then says whether the spectra rule it out. When they do not, the entry is *unresolved, not rejected* — usually because the distinguishing ions were never acquired, which is a statement about coverage.
+
+### calibrate
+
+Every tolerance the other commands use can be read off this instead of assumed. From PSMs and spectra it measures, per `--group-col` (the same column `discriminate --ppm-by-col` uses, e.g. an acquisition-mode column):
+
+1. **Shape.** Error by m/z bin in both Da and ppm. An Orbitrap's error is flat in ppm; an ion trap's is flat in Da, so its ppm error shrinks with m/z. Whichever unit is flatter is the right one for a tolerance, and the recommendation says `--ppm-by` or `--tol-da-by` accordingly.
+2. **Centre and spread.** Median and MAD of the error. Ion trap error is offset from zero; the offset is what makes a tight window centred on zero the wrong test.
+3. **Decoy control.** The whole ladder is moved by `--decoy-shift` (11.5 Da, a mass no fragment differs by) and scored identically. `calibration_sweep.csv` reports real and decoy ions kept at 1–6 MAD around the centre and at fixed Da and ppm windows around zero. The ratio is the contamination a window admits.
+4. **Near-cognate chance.** With `--reference`, how often a random tryptic peptide of each length finds a ≤ `--max-subs` neighbour, which is the floor below which `discriminate --reference` says nothing.
+
+On the Orbitrap / ion-trap dataset that set the defaults:
+
+```
+[cid] 481 ions: centre +0.1175 Da, MAD 0.0632 Da, 87% positive
+  error is flat in Da (ion trap shape): score with --tol-da-by cid=0.35
+  verification window: +0.1175 +/- 0.1265 Da (2 MAD), admits 4.8% decoy, keeps 78% of real ions
+[hcd] 225 ions: centre -0.0007 Da, MAD 0.0032 Da, 40% positive
+  error is flat in ppm (Orbitrap shape): score with --ppm-by hcd=20
+  verification window: -0.0007 +/- 0.0063 Da (2 MAD), admits 0.6% decoy, keeps 72% of real ions
+```
+
+The sweep is where the defaults come from. For CID, decoy contamination at 1–6 MAD runs 3.3, **4.8**, 8.8, 13.7, 22.5, 35.4%: 2 MAD is the knee, hence `TIGHT_MADS = 2`. The fixed windows show the two traps in one table: a zero-centred ±0.05 Da keeps 16% of real CID ions, and 20 ppm keeps 4% while admitting 39% decoy, which is why an ion-trap arm scored at an Orbitrap tolerance comes back empty. The near-cognate chance by length was 62.5% at 7 aa, 10% at 8, 2.5% at 9 and 0 at 10 and above, hence `MIN_NEAR_COGNATE_LEN = 9`.
+
+Run it on your own data before trusting those two numbers; they are properties of one instrument pair.
 
 ### cds-overlap
 
@@ -350,6 +380,7 @@ peptape/
   specificity.py  reference search, verdicts, twin peptides
   cds_overlap.py  peptide placement, annotated-CDS overlap, BED12 export
   discriminate.py distinguishing ions vs observed ions for ambiguous entries
+  calibrate.py    fragment error shape, centre, spread; decoy sweep; near-cognate chance
   rollup.py       join per-protein tables
   cli.py          command line
 tests/

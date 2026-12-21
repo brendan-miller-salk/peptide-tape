@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from . import __version__
+from .calibrate import DECOY_SHIFT_DA as cb_DECOY_SHIFT
 from .discriminate import TIGHT_MADS
 from .io import add_query_args, query_from_args, read_table
 
@@ -25,6 +26,21 @@ def _spectra_files(paths):
         out.extend(sorted(d.rglob("*")) if d.is_dir() else [d])
     return [p for p in out
             if p.name.lower().endswith((".mzml", ".mgf", ".mzml.gz", ".mgf.gz"))]
+
+
+def _add_psm_args(s):
+    """PSM table + spectra arguments shared by ladder, discriminate and calibrate."""
+    s.add_argument("--psms", nargs="+", required=True, help="PSM table(s), e.g. FragPipe psm.tsv")
+    s.add_argument("--preset", choices=["fragpipe", "generic"], default="generic")
+    s.add_argument("--psm-filter", default=None,
+                   help="pandas query on the raw PSM table, e.g. 'Purity >= 0.5'")
+    for c in ("peptide", "charge", "score", "file", "scan", "modseq"):
+        s.add_argument(f"--psm-{c}-col", default=None)
+    s.add_argument("--mods-format", default=None, choices=["fragpipe", "delta", "total"],
+                   help="fragpipe = Assigned Modifications; delta/total = bracketed masses in --psm-modseq-col")
+    s.add_argument("--spectra", nargs="+", required=True, help="mzML/MGF files or directories")
+    s.add_argument("--fixed-mod", nargs="*", default=["C=57.02146"],
+                   help="RESIDUE=MASS or RESIDUE=tmt|tmtpro|itraq4|itraq8, added where no mod is assigned")
 
 
 def _write(df, path):
@@ -142,6 +158,38 @@ def cmd_discriminate(a):
         _log(out.discrimination_verdict.str.split(":").str[0].value_counts().to_string())
 
 
+# ------------------------------------------------------------ calibrate
+def cmd_calibrate(a):
+    from . import calibrate as cb
+    from . import ladder as ld
+    psm = pd.concat([read_table(p) for p in a.psms], ignore_index=True)
+    if a.psm_filter:
+        psm = psm.query(a.psm_filter, engine="python")
+    norm = ld.normalize_psms(psm, a.preset, peptide=a.psm_peptide_col, charge=a.psm_charge_col,
+                             score=a.psm_score_col, file=a.psm_file_col, scan=a.psm_scan_col,
+                             modseq=a.psm_modseq_col, mods_format=a.mods_format)
+    if a.ppm_by_col and a.ppm_by_col in psm.columns and len(psm) == len(norm):
+        norm[a.ppm_by_col] = psm[a.ppm_by_col].values
+    summ, sw, sh = cb.run(norm, _spectra_files(a.spectra), fixed=ld.parse_fixed(a.fixed_mod),
+                          by_col=a.ppm_by_col, decoy_shift=a.decoy_shift,
+                          mads=a.tight_mads, log=_log)
+    out = Path(a.outdir)
+    _write(summ, out / "calibration.csv")
+    _write(sw, out / "calibration_sweep.csv")
+    _write(sh, out / "calibration_shape.csv")
+    if a.reference:
+        from .io import read_fasta
+        seqs = {}
+        for f in a.reference:
+            for acc, gene, seq in read_fasta(f):
+                seqs[acc] = seq
+        _log(f"near-cognate chance by length against {len(seqs):,} sequences "
+             f"({a.n_decoys} random tryptic decoys per length)")
+        ch = cb.chance_by_length(seqs, max_subs=a.max_subs, n=a.n_decoys, log=_log)
+        _write(ch, out / "calibration_near_cognate_chance.csv")
+        _log(ch.to_string(index=False))
+
+
 # ------------------------------------------------------------ cds overlap
 def cmd_cds(a):
     from . import cds_overlap as co
@@ -216,20 +264,11 @@ def main(argv=None):
 
     s = sub.add_parser("ladder", help="b/y fragment-ion ladder coverage from PSMs + spectra")
     add_query_args(s)
-    s.add_argument("--psms", nargs="+", required=True, help="PSM table(s), e.g. FragPipe psm.tsv")
-    s.add_argument("--preset", choices=["fragpipe", "generic"], default="generic")
-    s.add_argument("--psm-filter", default=None, help="pandas query on the raw PSM table, e.g. 'Purity >= 0.5'")
-    for c in ("peptide", "charge", "score", "file", "scan", "modseq"):
-        s.add_argument(f"--psm-{c}-col", default=None)
-    s.add_argument("--mods-format", default=None, choices=["fragpipe", "delta", "total"],
-                   help="fragpipe = Assigned Modifications; delta/total = bracketed masses in --psm-modseq-col")
+    _add_psm_args(s)
     s.add_argument("--lower-score-better", action="store_true", help="e.g. q-value or PEP as the score")
-    s.add_argument("--spectra", nargs="+", required=True, help="mzML/MGF files or directories")
     s.add_argument("--label", choices=["none", "tmt", "tmtpro", "itraq4", "itraq8"],
                    default="none", help="sets the reporter-ion window that is masked")
     s.add_argument("--reporter-window", type=float, nargs=2, default=None, metavar=("LO", "HI"))
-    s.add_argument("--fixed-mod", nargs="*", default=["C=57.02146"],
-                   help="RESIDUE=MASS or RESIDUE=tmt|tmtpro|itraq4|itraq8, added where no mod is assigned")
     s.add_argument("--ppm", type=float, default=20.0)
     s.add_argument("--tol-da", type=float, default=None,
                    help="absolute fragment tolerance in Da, instead of --ppm; "
@@ -244,14 +283,7 @@ def main(argv=None):
     s = sub.add_parser("discriminate",
                        help="which b/y ions separate an ambiguous peptide from its twin, and were they seen?")
     s.add_argument("--specificity", required=True, help="specificity output (CSV/TSV)")
-    s.add_argument("--psms", nargs="+", required=True)
-    s.add_argument("--preset", choices=["fragpipe", "generic"], default="generic")
-    s.add_argument("--psm-filter", default=None)
-    for c in ("peptide", "charge", "score", "file", "scan", "modseq"):
-        s.add_argument(f"--psm-{c}-col", default=None)
-    s.add_argument("--mods-format", default=None, choices=["fragpipe", "delta", "total"])
-    s.add_argument("--spectra", nargs="+", required=True, help="mzML/MGF files or directories")
-    s.add_argument("--fixed-mod", nargs="*", default=["C=57.02146"])
+    _add_psm_args(s)
     s.add_argument("--ppm", type=float, default=20.0)
     s.add_argument("--ppm-by", nargs="*", default=None, metavar="KEY=PPM",
                    help="per-group tolerance, e.g. hcd=20, with --ppm-by-col")
@@ -272,12 +304,32 @@ def main(argv=None):
                    help="with --reference: how many substitutions still count as near")
     s.add_argument("--tight-mads", type=float, default=TIGHT_MADS,
                    help="how many MADs from the measured error centre an ion may sit and "
-                        "still count as real; the centre and MAD are measured per spectrum, "
-                        "so this works for an offset ion trap as well as an Orbitrap")
+                        "still count as real; centre and MAD are measured per --ppm-by-col "
+                        "group from the ions matched, so an offset ion trap is handled. "
+                        "Derive it for your instrument with `peptape calibrate`")
     s.add_argument("--include-unique", action="store_true",
                    help="keep Unique entries in the output even without --reference")
     s.add_argument("--out", required=True)
     s.set_defaults(func=cmd_discriminate)
+
+    s = sub.add_parser("calibrate",
+                       help="measure fragment mass error and derive the tolerances from your data")
+    _add_psm_args(s)
+    s.add_argument("--group-col", "--ppm-by-col", dest="ppm_by_col", default=None,
+                   help="PSM column to calibrate separately by, e.g. an acquisition-mode column "
+                        "(same column discriminate's --ppm-by-col uses)")
+    s.add_argument("--decoy-shift", type=float, default=cb_DECOY_SHIFT,
+                   help="Da the whole ladder is moved to make the decoy control; "
+                        "any mass no real fragment differs by")
+    s.add_argument("--tight-mads", type=float, default=TIGHT_MADS,
+                   help="MAD multiple to report the verification window at")
+    s.add_argument("--reference", nargs="*", default=None,
+                   help="reference FASTA(s): also measure how often a random peptide of each "
+                        "length finds a near-cognate by chance (the --reference length floor)")
+    s.add_argument("--max-subs", type=int, default=1)
+    s.add_argument("--n-decoys", type=int, default=40, help="random peptides per length")
+    s.add_argument("--outdir", required=True)
+    s.set_defaults(func=cmd_calibrate)
 
     s = sub.add_parser("cds-overlap", help="do peptides sit on annotated CDS nucleotides?")
     add_query_args(s)

@@ -168,6 +168,28 @@ def _longest_run(ords, n):
     return best
 
 
+def named_ion_errors(peptide, mods, nterm, cterm, charge, obs_mz, *, fixed=None, window=0.6):
+    """{'b7': signed Da error, ...} for singly charged ions whose nearest peak
+    is within +/-window. This is what lets a reader see consistency: six ions
+    all within 0.02 Da of the arm's offset are real; nine scattered across
+    the window are not, however consecutive they look."""
+    mods = apply_fixed_mods(peptide, mods or {}, fixed or {})
+    t, o, z, mz = theoretical_ladder(peptide, mods, nterm, cterm, int(charge))
+    obs = np.sort(np.asarray(obs_mz, dtype=float))
+    out = {}
+    if not len(obs):
+        return out
+    for ti, oi, zi, m in zip(t, o, z, mz):
+        if zi != 1:
+            continue
+        k = np.searchsorted(obs, m)
+        lo, hi = obs[max(k - 1, 0)], obs[min(k, len(obs) - 1)]
+        near = lo if abs(lo - m) <= abs(hi - m) else hi
+        if abs(near - m) <= window:
+            out[f"{ti}{int(oi)}"] = float(near - m)
+    return out
+
+
 def coverage(b_ords, y_ords, n, consec=5):
     """Coverage of cleavage sites 1..n-1. b_i covers site i, y_j covers n-j."""
     sites = n - 1
@@ -183,7 +205,9 @@ def coverage(b_ords, y_ords, n, consec=5):
             "full_y": sites > 0 and len(y) == sites,
             "full_by_union": sites > 0 and len(union) == sites,
             f"consec{consec}": max(br, yr) >= consec,
-            "n_ions_matched": len(b_ords) + len(y_ords)}
+            "n_ions_matched": len(b_ords) + len(y_ords),
+            "b_ions": ";".join(f"b{i}" for i in sorted(b_ords)),
+            "y_ions": ";".join(f"y{j}" for j in sorted(y_ords))}
 
 
 def score_psm(peptide, mods, nterm, cterm, charge, obs_mz, *, ppm=20.0, window=None,
@@ -193,6 +217,14 @@ def score_psm(peptide, mods, nterm, cterm, charge, obs_mz, *, ppm=20.0, window=N
     b = set(o[m & (t == "b")].tolist())
     y = set(o[m & (t == "y")].tolist())
     cov = coverage(b, y, len(peptide), consec)
+    # signed error of each matched singly-charged ion: a tight cluster at the
+    # instrument's offset is one real series; a scatter is chance matches
+    errs = named_ion_errors(peptide, mods, nterm, cterm, charge, obs_mz)
+    got = {f"{ti}{int(oi)}" for ti, oi, zi, ok in zip(t, o, z, m) if ok and zi == 1}
+    e = {k: v for k, v in errs.items() if k in got}
+    ev = np.array(list(e.values()))
+    cov["ion_errors"] = ";".join(f"{k}:{v:+.3f}" for k, v in sorted(e.items(), key=lambda x: (x[0][0], int(x[0][1:]))))
+    cov["ion_error_mad"] = float(np.median(np.abs(ev - np.median(ev)))) if len(ev) >= 3 else float("nan")
     cov["n_ions_matched"] = int(m.sum())
     cov["n_ions_theoretical"] = int(len(m))
     return cov
@@ -400,11 +432,16 @@ def score_candidates(cands, spectra, *, fixed=None, ppm=20.0, window=None, conse
     return pd.DataFrame(rows)
 
 
+BEST_COLS = ["file", "scan", "charge", "b_ions", "y_ions", "ion_errors", "ion_error_mad"]
+
+
 def best_per_peptide(scored, consec=5):
-    """Each criterion maximized independently over a peptide's candidates."""
+    """Each criterion maximized independently over a peptide's candidates,
+    plus WHICH ions the best-covered candidate matched (best_*), so a
+    reader can see the ladder rather than only its score."""
     if scored.empty:
         return scored
-    return scored.groupby("peptide").agg(
+    agg = scored.groupby("peptide").agg(
         n_candidates=("candidate_rank", "size"),
         b_coverage_pct=("b_coverage_pct", "max"),
         y_coverage_pct=("y_coverage_pct", "max"),
@@ -414,6 +451,13 @@ def best_per_peptide(scored, consec=5):
         full_by_union=("full_by_union", "any"),
         **{f"consec{consec}": (f"consec{consec}", "any")},
     ).reset_index()
+    have = [c for c in BEST_COLS if c in scored.columns]
+    order = [c for c in ("by_union_coverage_pct", "longest_by_run", "n_ions_matched")
+             if c in scored.columns]
+    best = (scored.sort_values(order, ascending=False)
+            .drop_duplicates("peptide")[["peptide"] + have]
+            .rename(columns={c: f"best_{c}" for c in have}))
+    return agg.merge(best, on="peptide", how="left")
 
 
 def rollup_proteins(query, per_peptide, consec=5):
@@ -438,6 +482,13 @@ def rollup_proteins(query, per_peptide, consec=5):
                 d["max_by_union_coverage_pct"] = hit.by_union_coverage_pct.max()
                 d["max_longest_by_run"] = hit.longest_by_run.max()
                 d[f"n_peptides_consec{consec}"] = int(hit[f"consec{consec}"].sum())
+                # the ions behind the best number, so the number can be checked
+                top = hit.sort_values(["by_union_coverage_pct", "longest_by_run"],
+                                      ascending=False).iloc[0]
+                d["best_peptide"] = top.name
+                for c in BEST_COLS:
+                    if f"best_{c}" in hit.columns:
+                        d[f"best_{c}"] = top[f"best_{c}"]
         rows.append(d)
     return pd.DataFrame(rows)
 

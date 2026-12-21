@@ -16,6 +16,8 @@ peptape cds-overlap $Q --orf-gtf $D/orfs.gtf --annotation-gtf $D/annotation.gtf 
                         --peptides-out $O/cds_overlap_peptides.csv --bed-out $O/peptides.bed
 peptape discriminate --specificity $O/specificity.csv --psms $D/psms.tsv \
                         --preset generic --spectra $D/example.mgf --out $O/discriminate.csv
+peptape calibrate   --psms $D/psms.tsv --preset generic --spectra $D/example.mgf \
+                        --reference $D/reference.fasta --n-decoys 5 --outdir $O/calibrate
 peptape rollup --counts $O/counts.csv --ladder $O/ladder/ladder_proteins.csv \
                    --specificity $O/specificity.csv --cds-overlap $O/cds_overlap.csv \
                    --out $O/peptide_evidence.csv
@@ -24,3 +26,6 @@ column -s, -t < $O/peptide_evidence.csv
 echo
 echo "discriminating ions for the ambiguous entries:"
 column -s, -t < $O/discriminate.csv
+echo
+echo "fragment error, measured (calibrate):"
+column -s, -t < $O/calibrate/calibration.csv | cut -c1-160

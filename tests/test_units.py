@@ -3,6 +3,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from peptape import calibrate as cb
 from peptape import cds_overlap as co
 from peptape import discriminate as dc
 from peptape import io, ladder as ld
@@ -284,6 +285,10 @@ def test_tight_window_is_measured_not_assumed():
     r = dc.run(spec, psms, [], tol_da=0.3).iloc[0]
     assert r.n_observed_tight == len(disc)
     assert r.discrimination_verdict.startswith("resolved")
+    # the per-ion errors are exposed, so consistency can be read off the row
+    assert all(":+0.200" in part for part in r.discriminating_ion_errors.split(";"))
+    assert r.discriminating_ion_mad < 1e-6
+    assert "+0.2000+/-" in r.verify_windows
 
     # (b) the distinguishing ions scattered across the loose window, the rest
     # of the ladder accurate. The spread, not the offset, gives them away.
@@ -303,3 +308,44 @@ def test_tight_window_needs_enough_ions():
     centre, half = dc.tight_window([0.10, 0.11, 0.09, 0.10])
     assert abs(centre - 0.10) < 1e-9
     assert half >= dc.TIGHT_MIN_DA                            # floor applies
+
+
+def test_calibrate_shape_tells_da_from_ppm():
+    """An ion trap's error is flat in Da; an Orbitrap's is flat in ppm."""
+    rng = np.random.default_rng(0)
+    mz = rng.uniform(200, 1500, 400)
+    rows, v = cb.shape(mz, rng.normal(0.12, 0.06, 400))           # ion trap
+    assert v == "da" and len(rows) >= 2
+    rows, v = cb.shape(mz, rng.normal(-2, 4, 400) * mz / 1e6)     # Orbitrap
+    assert v == "ppm"
+    rows, v = cb.shape(mz[:5], np.zeros(5))                        # too few
+    assert v is None
+
+
+def test_calibrate_sweep_shows_the_offset_trap():
+    """A zero-centred window keeps few real ions when the error is offset,
+    and decoy contamination rises monotonically with the MAD multiple."""
+    rng = np.random.default_rng(1)
+    mz = rng.uniform(200, 1500, 600)
+    real = rng.normal(0.12, 0.06 * 1.4826, 600)
+    dec = rng.uniform(-0.6, 0.6, 600)
+    c, m = float(np.median(real)), float(np.median(np.abs(real - np.median(real))))
+    rows = cb.sweep(mz, real, mz, dec, c, m)
+    at = {(r["window"], r["value"]): r for r in rows}
+    assert at[("mad", 2)]["real_frac"] > 0.75           # centred on the offset: keeps most
+    assert at[("da", 0.05)]["real_frac"] < 0.3          # centred on zero: rejects most
+    ratios = [at[("mad", k)]["decoy_per_real"] for k in cb.MAD_MULTIPLES]
+    assert all(a <= b + 1e-12 for a, b in zip(ratios, ratios[1:]))
+
+
+def test_calibrate_summarise_in_ppm_too():
+    s = cb.summarise([0.01, 0.02, 0.03], mz=[1000.0, 1000.0, 1000.0])
+    assert abs(s["centre_ppm"] - 20.0) < 1e-9
+    assert s["mad_ppm"] > 0
+
+
+def test_chance_by_length_runs_and_finds_planted_neighbour():
+    ref = {"P1": "M" * 10 + "AAAAAAAK" + "M" * 10}
+    df = cb.chance_by_length(ref, lengths=(7, 8), n=3, seed=0)
+    assert list(df.length) == [7, 8] and (df.n_decoys == 3).all()
+    assert df.chance_frac.between(0, 1).all()

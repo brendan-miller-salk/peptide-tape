@@ -68,10 +68,11 @@ def observed_ions(peptide, mods, nterm, cterm, charge, obs_mz, *, fixed=None,
 
 
 # Below this length a 1-substitution neighbour is the rule, not evidence.
-# Measured against a 294k-sequence human reference with random tryptic decoys:
-# length 7 finds one 70% of the time, length 8 15%, length >= 9 never (0/40 at
-# each of 9, 11, 14, 16, 22, 23, 27). So a short hit says nothing about the
-# peptide and reporting it would only manufacture doubt.
+# Measured with `peptape calibrate --reference` against a 294k-sequence human
+# reference, 40 random tryptic decoys per length: 7 aa finds one 62.5% of the
+# time, 8 aa 10%, 9 aa 2.5%, 10 aa and above 0%. So a short hit says nothing
+# about the peptide and reporting it would only manufacture doubt. Re-derive
+# this for your reference; it is a property of its size.
 MIN_NEAR_COGNATE_LEN = 9
 
 # A loose absolute tolerance is needed for ion trap data, but it also sweeps up
@@ -92,12 +93,13 @@ MIN_NEAR_COGNATE_LEN = 9
 # 6 matched ions the centre wobbles by +/-0.042 Da and the window keeps only
 # 65% of real ions, against 80% at 40 ions.
 #
-# TIGHT_MADS = 2 comes from a shifted-ladder decoy control on that dataset
-# (every b/y ion moved 11.5 Da, a mass no fragment has), which is where decoy
-# contamination is still low before it climbs steeply:
-#   HCD  2 MAD = +/-0.006 Da  73% of real ions, 0.6% decoy  (3 MAD: 0.6%)
-#   CID  2 MAD = +/-0.123 Da  78% of real ions, 4.9% decoy  (3 MAD: 8.2%,
-#                                                            4 MAD: 13.2%)
+# TIGHT_MADS = 2 comes from `peptape calibrate`'s shifted-ladder decoy control
+# on that dataset (every b/y ion moved 11.5 Da, a mass no fragment has), which
+# is where decoy contamination is still low before it climbs steeply:
+#   HCD  2 MAD = +/-0.0063 Da  72% of real ions, 0.6% decoy
+#   CID  2 MAD = +/-0.1265 Da  78% of real ions, 4.8% decoy
+#        (1..6 MAD: 3.3, 4.8, 8.8, 13.7, 22.5, 35.4% decoy)
+# Run calibrate on your own data; these are properties of one instrument pair.
 TIGHT_MADS = 2.0
 # Floor, so a handful of ions agreeing by luck cannot collapse the window.
 TIGHT_MIN_DA = 0.005
@@ -261,6 +263,7 @@ def run(spec, psms, spectra, *, ppm=20.0, ppm_by=None, by_col=None,
     windows = {k: tight_window(v, mads=tight_mads) for k, v in pooled.items()}
     if log:
         for k, w in sorted(windows.items(), key=lambda x: str(x[0])):
+            k = "all" if k is None else k
             if w:
                 log(f"  tight window [{k}]: {w[0]:+.4f} +/- {w[1]:.4f} Da "
                     f"from {len(pooled[k])} matched ions")
@@ -288,6 +291,7 @@ def run(spec, psms, spectra, *, ppm=20.0, ppm_by=None, by_col=None,
             disc = distinguishing_ions(q, t, tol)
             names = [d[0] for d in disc]
             seen, tight_seen, scanned = set(), set(), 0
+            ion_err, used_windows = {}, {}      # per ion: (error, centre it was judged against)
             for h in psms[psms["peptide"] == q].itertuples(index=False):
                 try:
                     mz = src.get(str(h.file), int(h.scan))
@@ -305,6 +309,14 @@ def run(spec, psms, spectra, *, ppm=20.0, ppm_by=None, by_col=None,
                 # is offset from zero, so a tight window centred on 0 would
                 # reject real ions and test calibration instead of reality.
                 win = windows.get(key)
+                ref = win[0] if win else 0.0
+                for n_, e_ in ld.named_ion_errors(h.peptide, h.mods, h.nterm, h.cterm,
+                                               h.charge, mz, fixed=fixed).items():
+                    # keep, per ion, the spectrum where it sat closest to centre
+                    if n_ not in ion_err or abs(e_ - ref) < abs(ion_err[n_][0] - ion_err[n_][1]):
+                        ion_err[n_] = (e_, ref)
+                if win:
+                    used_windows[key] = win
                 if win is None:              # too few ions to estimate; do not
                     tight_seen |= observed_ions(   # invent a verdict from noise
                         h.peptide, h.mods, h.nterm, h.cterm, h.charge, mz,
@@ -319,6 +331,11 @@ def run(spec, psms, spectra, *, ppm=20.0, ppm_by=None, by_col=None,
             got = [n for n in names if (n[0], int(n[1:])) in seen]
             tight = [n for n in got if (n[0], int(n[1:])) in tight_seen]
             loose_only = [n for n in got if n not in tight]
+            got_err = [f"{n}:{ion_err[n][0]:+.3f}" for n in got if n in ion_err]
+            te = np.array([ion_err[n][0] for n in tight if n in ion_err])
+            ion_mad = float(np.median(np.abs(te - np.median(te)))) if len(te) >= 3 else np.nan
+            wins = "|".join(f"{'all' if k is None else k}:{c:+.4f}+/-{hh:.4f}"
+                            for k, (c, hh) in sorted(used_windows.items(), key=lambda x: str(x[0])))
             # one ion is evidence, not proof: a single low-intensity peak inside
             # tolerance can be noise, so "all" and "some" are kept apart
             if not disc:
@@ -348,6 +365,9 @@ def run(spec, psms, spectra, *, ppm=20.0, ppm_by=None, by_col=None,
                 "observed_discriminating_ions": ";".join(got),
                 "n_observed_tight": len(tight),
                 "observed_loose_only_ions": ";".join(loose_only),
+                "discriminating_ion_errors": ";".join(got_err),
+                "discriminating_ion_mad": ion_mad,
+                "verify_windows": wins,
                 "n_spectra_scored": scanned,
                 "discrimination_verdict": v,
             })
@@ -355,6 +375,7 @@ def run(spec, psms, spectra, *, ppm=20.0, ppm_by=None, by_col=None,
             "twin_peptide_protein", "n_discriminating", "discriminating_ions",
             "n_observed_discriminating", "observed_discriminating_ions",
             "n_observed_tight", "observed_loose_only_ions",
+            "discriminating_ion_errors", "discriminating_ion_mad", "verify_windows",
             "n_spectra_scored", "discrimination_verdict"]
     return pd.DataFrame(rows, columns=cols)
 
@@ -366,8 +387,11 @@ DICTIONARY = [
     ("discriminating_ions", "Which ions those are, e.g. b6;y5"),
     ("n_observed_discriminating", "How many of them matched a peak in this entry's own spectra"),
     ("observed_discriminating_ions", "Which ones were observed"),
-    ("n_observed_tight", f"How many sit within {TIGHT_MADS} MAD of the error centre measured in that spectrum. Only these count toward the verdict"),
-    ("observed_loose_only_ions", "Seen at the run's tolerance but NOT when tightened: likely unrelated peaks, not evidence"),
+    ("n_observed_tight", f"How many sit within {TIGHT_MADS} MAD of the error centre measured for that group. Only these count toward the verdict"),
+    ("observed_loose_only_ions", "Seen at the run's tolerance but outside the measured window: likely unrelated peaks, not evidence"),
+    ("discriminating_ion_errors", "Signed Da error of each observed distinguishing ion, e.g. b4:+0.020;b5:+0.111. Read these for consistency"),
+    ("discriminating_ion_mad", "MAD of the verified ions' errors (3+ ions). Tight = one real series; wide = scattered chance matches"),
+    ("verify_windows", "The measured window each group's ions were judged against, centre +/- half-width in Da"),
     ("n_spectra_scored", "PSMs found for this peptide and read from the spectrum files"),
     ("discrimination_verdict", "resolved (all seen) / partly resolved / not resolved / "
                                "indistinguishable (none differ) / no spectrum scored"),
