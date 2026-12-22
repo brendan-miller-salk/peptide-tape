@@ -200,8 +200,25 @@ def test_distinguishing_ions_matches_specificity_count():
     for a, b in [("DSYVGEDAQSK", "DSYVGDEAQSK"),       # ED -> DE swap
                  ("MLVASIR", "MLVAISR"),
                  ("PEPTIDEK", "PEPTVDEK"),
-                 ("ACDEK", "ACDEK")]:
+                 ("ACDEK", "ACDEK"),
+                 ("GGGAAHR", "GGQAHR"),              # different length: GG = Q
+                 ("AGGLLDPR", "QGILDPR")]:           # AG = Q, plus I = L
         assert len(dc.distinguishing_ions(a, b)) == sp._n_distinguishing(a, b), (a, b)
+
+
+def test_distinguishing_ions_different_length_twin():
+    """Ions are compared by mass, not ordinal, when the twin is shorter.
+
+    GGGAAHR vs GGQAHR: query b4 GGGA = twin b3 GGQ and query y5 GAAHR = twin
+    y4 QAHR, so only b3 (GGG) and y4 (AAHR) belong to the query alone. The
+    twin's same-ordinal ions there (GGQ, QAHR) are also query ions, so there
+    is no twin-only ion to weigh against them.
+    """
+    disc = dc.distinguishing_ions("GGGAAHR", "GGQAHR")
+    assert [n for n, _, _ in disc] == ["b3", "y4"]
+    assert all(t is None for _, _, t in disc)
+    # same length, nothing shared across ordinals: twin ion kept for weighing
+    assert all(t is not None for _, _, t in dc.distinguishing_ions("PEPTIDEK", "PEPTVDEK"))
 
 
 def test_discriminate_verdicts():

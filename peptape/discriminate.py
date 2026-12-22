@@ -43,15 +43,32 @@ def _singly(seq, mods=None, nterm=0.0, cterm=0.0):
 
 
 def distinguishing_ions(query, twin, tol=0.005):
-    """[(name, query_mz, twin_mz)] for ions whose mass differs by more than tol.
+    """[(name, query_mz, twin_mz)] for query ions no twin ion can explain.
 
-    Only ordinals the two share are compared. Unmodified residues on both
-    sides, matching specificity._n_distinguishing, whose count this reproduces.
+    A query ion distinguishes when no twin ion of the same type (b or y) lies
+    within tol of it, at any ordinal. Comparing ordinal to ordinal overcounts
+    when the twin is a different length: in GGGAAHR vs GGQAHR (GG = Q) query
+    b4 GGGA differs from twin b4 but is exactly twin b3 GGQ, so a peak there
+    says nothing. Unmodified residues on both sides, the same rule as
+    specificity._n_distinguishing, whose count this reproduces.
+
+    twin_mz is the twin's ion at the same ordinal when that ion is itself
+    distinguishing (no query ion of its type within tol), else None: a peak at
+    a mass both ladders share is evidence for neither, so it is not weighed.
     """
     a, b = _singly(query), _singly(twin)
-    return [(f"{k[0]}{k[1]}", v, b[k]) for k, v in
-            sorted(a.items(), key=lambda x: (x[0][0], x[0][1]))
-            if k in b and abs(v - b[k]) > tol]
+
+    def lone(mz, ion_type, other):
+        return all(abs(mz - v) > tol for (t, _), v in other.items() if t == ion_type)
+
+    out = []
+    for k, v in sorted(a.items(), key=lambda x: (x[0][0], x[0][1])):
+        if not lone(v, k[0], b):
+            continue
+        tw = b.get(k)
+        out.append((f"{k[0]}{k[1]}", v,
+                    tw if tw is not None and lone(tw, k[0], a) else None))
+    return out
 
 
 def observed_ions(peptide, mods, nterm, cterm, charge, obs_mz, *, fixed=None,
